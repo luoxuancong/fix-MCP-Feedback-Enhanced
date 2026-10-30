@@ -49,6 +49,7 @@ test_reports/
 
 # Temporary test files
 test_*.py
+!tests/**/test_*.py
 
 # User configuration files
 ui_settings.json

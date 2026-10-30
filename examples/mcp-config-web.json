@@ -2,7 +2,9 @@
   "mcpServers": {
     "mcp-feedback-enhanced": {
       "command": "uvx",
-      "args": ["mcp-feedback-enhanced@latest"],
+      "args": [
+        "mcp-feedback-enhanced@latest"
+      ],
       "timeout": 604800,
       "env": {
         "MCP_DESKTOP_MODE": "false",
@@ -10,7 +12,9 @@
         "MCP_WEB_PORT": "8765",
         "MCP_DEBUG": "false"
       },
-      "autoApprove": ["interactive_feedback"]
+      "autoApprove": [
+        "interactive_feedback"
+      ]
     }
   }
 }

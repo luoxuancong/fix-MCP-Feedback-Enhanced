@@ -12,6 +12,11 @@
     window.MCPFeedback = window.MCPFeedback || {};
     window.MCPFeedback.Utils = window.MCPFeedback.Utils || {};
 
+    // 沒有時間或時間無法解析時顯示「未知」（依介面語言）
+    function unknownText() {
+        return window.i18nManager ? window.i18nManager.t('sessionManagement.sessionDetails.unknown') : '未知';
+    }
+
     /**
      * 時間工具類
      */
@@ -22,7 +27,7 @@
         formatTimestamp: function(timestamp, options) {
             options = options || {};
             
-            if (!timestamp) return '未知';
+            if (!timestamp) return unknownText();
 
             try {
                 // 處理時間戳格式（毫秒轉秒）
@@ -33,15 +38,20 @@
 
                 const date = new Date(normalizedTimestamp * 1000);
                 if (isNaN(date.getTime())) {
-                    return '無效時間';
+                    return unknownText();
                 }
 
+                // 時間與日期跟介面語言（zh-TW、zh-CN、en），不跟瀏覽器語系
+                const locale = window.i18nManager ? window.i18nManager.getCurrentLanguage() : undefined;
                 if (options.format === 'time') {
                     // 只返回時間部分
-                    return date.toLocaleTimeString();
+                    return date.toLocaleTimeString(locale);
                 } else if (options.format === 'date') {
                     // 只返回日期部分
-                    return date.toLocaleDateString();
+                    return date.toLocaleDateString(locale);
+                } else if (options.format === 'datetime') {
+                    // 日期加時:分
+                    return date.toLocaleDateString(locale) + ' ' + date.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' });
                 } else if (options.format === 'iso') {
                     // ISO 格式
                     return date.toISOString();
@@ -58,34 +68,58 @@
                 }
             } catch (error) {
                 console.warn('時間格式化失敗:', timestamp, error);
-                return '格式錯誤';
+                return unknownText();
             }
         },
 
         /**
+         * 動態產生的 HTML 裡要顯示的時間：回傳帶 data-timestamp 的 span，
+         * 切換語言時 i18nManager.applyTranslations 會依新語言重新格式化。dateValue 是 ISO 字串或毫秒
+         */
+        timestampHTML: function(dateValue, format) {
+            const ms = new Date(dateValue).getTime();
+            if (isNaN(ms)) return '';
+            return '<span data-timestamp="' + ms + '" data-time-format="' + format + '">' +
+                this.formatTimestamp(ms, { format: format }) + '</span>';
+        },
+
+        /**
          * 格式化持續時間（秒）- 支援國際化
+         * 單位是拉丁字母單字（英文）時數字與單位、各段之間加空格，數量 1 用單數；中文維持緊湊
          */
         formatDuration: function(seconds) {
-            if (!seconds || seconds < 0) {
-                const secondsText = this.getTimeUnitText('seconds');
-                return `0${secondsText}`;
+            const total = seconds > 0 ? Math.floor(seconds) : 0;
+            const hours = Math.floor(total / 3600);
+            const minutes = Math.floor((total % 3600) / 60);
+            const remainingSeconds = total % 60;
+
+            const self = this;
+            const sep = /[a-z]/i.test(this.getTimeUnitText('seconds')) ? ' ' : '';
+            function part(value, unit) {
+                return value + sep + self.getTimeUnitText(value === 1 ? unit : unit + 's');
             }
-
-            const hours = Math.floor(seconds / 3600);
-            const minutes = Math.floor((seconds % 3600) / 60);
-            const remainingSeconds = Math.floor(seconds % 60);
-
-            const hoursText = this.getTimeUnitText('hours');
-            const minutesText = this.getTimeUnitText('minutes');
-            const secondsText = this.getTimeUnitText('seconds');
 
             if (hours > 0) {
-                return `${hours}${hoursText}${minutes > 0 ? minutes + minutesText : ''}`;
+                return minutes > 0 ? part(hours, 'hour') + sep + part(minutes, 'minute') : part(hours, 'hour');
             } else if (minutes > 0) {
-                return `${minutes}${minutesText}${remainingSeconds > 0 ? remainingSeconds + secondsText : ''}`;
-            } else {
-                return `${remainingSeconds}${secondsText}`;
+                return remainingSeconds > 0 ? part(minutes, 'minute') + sep + part(remainingSeconds, 'second') : part(minutes, 'minute');
             }
+            return part(remainingSeconds, 'second');
+        },
+
+        /**
+         * 會話持續時間（秒）：開始用 created_at，結束用 completed_at，
+         * 沒有就用最後一則使用者訊息的時間（送出回饋的時間）；缺一或順序不對回傳 null
+         */
+        calculateSessionDuration: function(session) {
+            const messages = session.user_messages || [];
+            const lastMessage = messages[messages.length - 1];
+            const start = this.normalizeTimestamp(session.created_at);
+            const end = this.normalizeTimestamp(session.completed_at || (lastMessage && lastMessage.timestamp));
+            if (!start || !end || end < start) {
+                return null;
+            }
+            return end - start;
         },
 
         /**
@@ -98,55 +132,18 @@
 
             // 回退到預設值（繁體中文）
             const fallbackUnits = {
+                'second': '秒',
                 'seconds': '秒',
+                'minute': '分鐘',
                 'minutes': '分鐘',
+                'hour': '小時',
                 'hours': '小時',
                 'days': '天',
                 'ago': '前',
-                'justNow': '剛剛',
-                'about': '約'
+                'justNow': '剛剛'
             };
 
             return fallbackUnits[unit] || unit;
-        },
-
-        /**
-         * 格式化相對時間（多久之前）- 支援國際化
-         */
-        formatRelativeTime: function(timestamp) {
-            if (!timestamp) return '未知';
-
-            try {
-                let normalizedTimestamp = timestamp;
-                if (timestamp > 1e12) {
-                    normalizedTimestamp = timestamp / 1000;
-                }
-
-                const now = Date.now() / 1000;
-                const diff = now - normalizedTimestamp;
-
-                const minutesText = this.getTimeUnitText('minutes');
-                const hoursText = this.getTimeUnitText('hours');
-                const daysText = this.getTimeUnitText('days');
-                const agoText = this.getTimeUnitText('ago');
-                const justNowText = this.getTimeUnitText('justNow');
-
-                if (diff < 60) {
-                    return justNowText;
-                } else if (diff < 3600) {
-                    const minutes = Math.floor(diff / 60);
-                    return `${minutes}${minutesText}${agoText}`;
-                } else if (diff < 86400) {
-                    const hours = Math.floor(diff / 3600);
-                    return `${hours}${hoursText}${agoText}`;
-                } else {
-                    const days = Math.floor(diff / 86400);
-                    return `${days}${daysText}${agoText}`;
-                }
-            } catch (error) {
-                console.warn('相對時間計算失敗:', timestamp, error);
-                return '計算錯誤';
-            }
         },
 
         /**
@@ -385,49 +382,6 @@
             const todayEnd = todayStart + 86400; // 24小時後
             
             return normalizedTimestamp >= todayStart && normalizedTimestamp < todayEnd;
-        },
-
-        /**
-         * 估算會話持續時間（用於歷史會話）- 支援國際化
-         */
-        estimateSessionDuration: function(sessionData) {
-            // 基礎時間 2 分鐘
-            let estimatedMinutes = 2;
-
-            // 根據摘要長度調整
-            if (sessionData.summary) {
-                const summaryLength = sessionData.summary.length;
-                if (summaryLength > 100) {
-                    estimatedMinutes += Math.floor(summaryLength / 50);
-                }
-            }
-
-            // 根據會話 ID 的哈希值增加隨機性
-            if (sessionData.session_id) {
-                const hash = this.simpleHash(sessionData.session_id);
-                const variation = (hash % 5) + 1; // 1-5 分鐘的變化
-                estimatedMinutes += variation;
-            }
-
-            // 限制在合理範圍內
-            estimatedMinutes = Math.max(1, Math.min(estimatedMinutes, 15));
-
-            const aboutText = this.getTimeUnitText('about');
-            const minutesText = this.getTimeUnitText('minutes');
-            return `${aboutText} ${estimatedMinutes} ${minutesText}`;
-        },
-
-        /**
-         * 簡單哈希函數
-         */
-        simpleHash: function(str) {
-            let hash = 0;
-            for (let i = 0; i < str.length; i++) {
-                const char = str.charCodeAt(i);
-                hash = ((hash << 5) - hash) + char;
-                hash = hash & hash; // 轉換為 32 位整數
-            }
-            return Math.abs(hash);
         }
     };
 

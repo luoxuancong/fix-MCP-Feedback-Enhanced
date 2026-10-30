@@ -29,18 +29,23 @@ on:
 jobs:
   release:
     runs-on: ubuntu-latest
+    # PyPI Trusted Publishing（OIDC）：PyPI 端信任本 repo 的 publish.yml + pypi environment，
+    # 不再使用長效 API token；id-token: write 讓 GitHub 發 OIDC token 給 PyPI。
+    environment:
+      name: pypi
+      url: https://pypi.org/project/mcp-feedback-enhanced/
     permissions:
       contents: write
       id-token: write
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
       with:
         fetch-depth: 0
         token: ${{ secrets.GITHUB_TOKEN }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v4
+      uses: astral-sh/setup-uv@v10.1.0
       with:
         version: "latest"
 
@@ -463,9 +468,6 @@ jobs:
 
     - name: Publish to PyPI
       uses: pypa/gh-action-pypi-publish@release/v1
-      with:
-        user: __token__
-        password: ${{ secrets.PYPI_API_TOKEN }}
 
 
 
@@ -475,7 +477,7 @@ jobs:
         git push origin "v${{ steps.bump_version.outputs.new }}"
 
     - name: Create GitHub Release
-      uses: softprops/action-gh-release@v2
+      uses: softprops/action-gh-release@v3
       with:
         tag_name: "v${{ steps.bump_version.outputs.new }}"
         name: "Release v${{ steps.bump_version.outputs.new }}"

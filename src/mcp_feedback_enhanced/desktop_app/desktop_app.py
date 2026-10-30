@@ -10,8 +10,12 @@
 
 import asyncio
 import os
+import platform
+import subprocess
 import sys
+import tempfile
 import time
+from pathlib import Path
 
 
 # 導入現有的 MCP Feedback Enhanced 模組
@@ -20,7 +24,7 @@ try:
     from mcp_feedback_enhanced.web.main import WebUIManager, get_web_ui_manager
 except ImportError as e:
     # 在這裡無法使用 debug_log，因為導入失敗
-    sys.stderr.write(f"無法導入 MCP Feedback Enhanced 模組: {e}\n")
+    sys.stderr.write(f"無法匯入 MCP Feedback Enhanced 模組: {e}\n")
     sys.exit(1)
 
 
@@ -82,7 +86,7 @@ class DesktopApp:
         if not (
             self.web_manager.server_thread and self.web_manager.server_thread.is_alive()
         ):
-            raise RuntimeError("Web 服務器啟動失敗")
+            raise RuntimeError("Web 伺服器啟動失敗")
 
         server_url = self.web_manager.get_server_url()
         debug_log(f"Web 後端服務已啟動: {server_url}")
@@ -92,8 +96,6 @@ class DesktopApp:
         """創建測試會話"""
         if not self.web_manager:
             raise RuntimeError("Web 管理器未初始化")
-
-        import tempfile
 
         with tempfile.TemporaryDirectory() as temp_dir:
             session_id = self.web_manager.create_session(
@@ -106,20 +108,18 @@ class DesktopApp:
         """啟動 Tauri 桌面應用程式"""
         debug_log("正在啟動 Tauri 桌面視窗...")
 
-        import os
-        import subprocess
-        from pathlib import Path
-
         # 找到 Tauri 可執行檔案
         # 首先嘗試從打包後的位置找（PyPI 安裝後的位置）
         try:
-            from mcp_feedback_enhanced.desktop_release import __file__ as desktop_init
+            # 延遲匯入：發佈包沒附桌面 binary 時退回開發環境路徑（見下方 except）；
+            # 測試也靠呼叫時才讀 __file__ 來換成假的 binary 目錄
+            from mcp_feedback_enhanced.desktop_release import (  # noqa: PLC0415
+                __file__ as desktop_init,
+            )
 
             desktop_dir = Path(desktop_init).parent
 
             # 根據平台選擇對應的二進制文件
-            import platform
-
             system = platform.system().lower()
             machine = platform.machine().lower()
 
@@ -233,8 +233,26 @@ class DesktopApp:
             )
             debug_log("Tauri 桌面應用程式已啟動")
 
-            # 等待一下確保應用程式啟動
+            # 等待一下確保應用程式啟動。觀察期內以非零碼退出（Defender 隔離、glibc
+            # 太舊、Gatekeeper 擋下、缺 WebView runtime）視為啟動失敗，讓呼叫端退回
+            # 瀏覽器；否則使用者面前什麼都沒有，只能等到 timeout。exit 0 是使用者
+            # 自己關了視窗，沿用既有語意（不算失敗）。
             await asyncio.sleep(2)
+            exit_code = self.app_handle.poll()
+            if exit_code:
+                stderr_tail = ""
+                try:
+                    # 子程序可能把 stderr 寫端留給 WebView 等後代，read() 會等到它們
+                    # 全部關閉；用有上限的 communicate，逾時就放棄尾段、只報 exit code
+                    _, err = self.app_handle.communicate(timeout=1)
+                    stderr_tail = (err or b"").decode("utf-8", "replace")[-500:]
+                except Exception:
+                    pass
+                self.app_handle = None
+                raise RuntimeError(
+                    f"桌面應用程式啟動後隨即退出（exit code {exit_code}）"
+                    + (f"：{stderr_tail.strip()}" if stderr_tail.strip() else "")
+                )
 
         except Exception as e:
             debug_log(f"啟動 Tauri 應用程式失敗: {e}")
@@ -328,7 +346,7 @@ def run_desktop_app():
             loop.close()
 
     except Exception as e:
-        sys.stderr.write(f"桌面應用程式運行失敗: {e}\n")
+        sys.stderr.write(f"桌面應用程式執行失敗: {e}\n")
         sys.exit(1)
 
 

@@ -75,7 +75,7 @@
                     </button>
                 </div>
                 <div class="prompt-management-description" data-i18n="prompts.management.description">
-                    管理您的常用提示詞模板，可在回饋輸入時快速選用
+                    管理您的常用提示詞範本，可在回饋輸入時快速選用
                 </div>
                 <div class="prompt-settings-list" id="promptSettingsList">
                     <!-- 提示詞列表將在這裡動態生成 -->
@@ -158,7 +158,7 @@
                     尚未建立任何常用提示詞
                 </div>
                 <div style="font-size: 12px; color: var(--text-secondary); margin-top: 8px;" data-i18n="prompts.management.emptyHint">
-                    點擊上方「新增提示詞」按鈕開始建立您的第一個提示詞模板
+                    點選上方「新增提示詞」按鈕開始建立您的第一個提示詞範本
                 </div>
             </div>
         `;
@@ -172,12 +172,14 @@
         const lastUsedDate = prompt.lastUsedAt ? this.formatDate(prompt.lastUsedAt) : null;
         const truncatedContent = this.truncateText(prompt.content, 80);
         const isAutoSubmit = prompt.isAutoSubmit || false;
+        // 自動提交是圖示按鈕：說明放在 title／aria-label；用 data-i18n 會在套用翻譯時把圖示換成文字
+        const autoSubmitKey = isAutoSubmit ? 'prompts.management.cancelAutoSubmit' : 'prompts.management.setAutoSubmit';
 
         return `
-            <div class="prompt-settings-item ${isAutoSubmit ? 'auto-submit-prompt' : ''}" data-prompt-id="${prompt.id}">
+            <div class="prompt-settings-item ${isAutoSubmit ? 'auto-submit-prompt' : ''}" data-prompt-id="${Utils.escapeHtml(prompt.id)}">
                 <div class="prompt-settings-info">
                     <div class="prompt-settings-name">
-                        ${isAutoSubmit ? '<span class="auto-submit-badge" title="自動提交提示詞">⏰</span>' : ''}
+                        ${isAutoSubmit ? `<span class="auto-submit-badge" title="${Utils.escapeHtml(this.t('prompts.management.autoSubmit', '自動提交'))}" data-i18n-title="prompts.management.autoSubmit">⏰</span>` : ''}
                         ${Utils.escapeHtml(prompt.name)}
                     </div>
                     <div class="prompt-settings-content">${Utils.escapeHtml(truncatedContent)}</div>
@@ -189,15 +191,15 @@
                 </div>
                 <div class="prompt-settings-actions">
                     <button type="button" class="prompt-action-btn auto-submit-btn ${isAutoSubmit ? 'active' : ''}"
-                            data-prompt-id="${prompt.id}"
-                            title="${isAutoSubmit ? '取消自動提交' : '設定為自動提交'}"
-                            data-i18n="${isAutoSubmit ? 'prompts.management.cancelAutoSubmit' : 'prompts.management.setAutoSubmit'}">
+                            data-prompt-id="${Utils.escapeHtml(prompt.id)}"
+                            title="${Utils.escapeHtml(this.t(autoSubmitKey, isAutoSubmit ? '取消自動提交' : '設定為自動提交'))}" data-i18n-title="${autoSubmitKey}"
+                            aria-label="${Utils.escapeHtml(this.t(autoSubmitKey, isAutoSubmit ? '取消自動提交' : '設定為自動提交'))}" data-i18n-aria-label="${autoSubmitKey}">
                         ${isAutoSubmit ? '⏸️' : '⏰'}
                     </button>
-                    <button type="button" class="prompt-action-btn edit-btn" data-prompt-id="${prompt.id}" data-i18n="prompts.management.edit">
+                    <button type="button" class="prompt-action-btn edit-btn" data-prompt-id="${Utils.escapeHtml(prompt.id)}" data-i18n="prompts.management.edit">
                         編輯
                     </button>
-                    <button type="button" class="prompt-action-btn delete-btn delete" data-prompt-id="${prompt.id}" data-i18n="prompts.management.delete">
+                    <button type="button" class="prompt-action-btn delete-btn delete" data-prompt-id="${Utils.escapeHtml(prompt.id)}" data-i18n="prompts.management.delete">
                         刪除
                     </button>
                 </div>
@@ -493,17 +495,10 @@
     };
 
     /**
-     * 格式化日期
+     * 格式化日期（回傳 HTML，跟介面語言，切換語言時重新格式化）
      */
     PromptSettingsUI.prototype.formatDate = function(dateString) {
-        if (!dateString) return '';
-        
-        try {
-            const date = new Date(dateString);
-            return date.toLocaleDateString() + ' ' + date.toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'});
-        } catch (error) {
-            return dateString;
-        }
+        return dateString ? Utils.Time.timestampHTML(dateString, 'datetime') : '';
     };
 
     /**

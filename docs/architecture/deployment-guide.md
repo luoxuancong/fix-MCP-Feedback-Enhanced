@@ -2,22 +2,22 @@
 
 ## 🚀 部署架構概覽
 
-MCP Feedback Enhanced 支援多種部署環境，具備智能環境檢測和自適應配置能力。
+MCP Feedback Enhanced 支援本機、SSH 遠端、WSL 與桌面應用程式等使用方式；程式只依環境決定怎麼開啟介面，遠端存取需要自行設定埠轉發。
 
 ### 部署拓撲圖
 
 ```mermaid
 graph TB
-    subgraph "本地開發環境"
-        LOCAL[本地機器]
-        LOCAL_BROWSER[本地瀏覽器]
+    subgraph "本機開發環境"
+        LOCAL[本機]
+        LOCAL_BROWSER[本機瀏覽器]
         LOCAL --> LOCAL_BROWSER
     end
 
-    subgraph "SSH 遠程環境"
-        REMOTE[遠程服務器]
-        SSH_TUNNEL[SSH 隧道]
-        LOCAL_CLIENT[本地客戶端]
+    subgraph "SSH 遠端環境"
+        REMOTE[遠端伺服器]
+        SSH_TUNNEL[SSH 埠轉發<br/>需手動設定]
+        LOCAL_CLIENT[本機用戶端]
         REMOTE --> SSH_TUNNEL
         SSH_TUNNEL --> LOCAL_CLIENT
     end
@@ -27,421 +27,282 @@ graph TB
         WIN_BROWSER[Windows 瀏覽器]
         WSL --> WIN_BROWSER
     end
-
-    subgraph "容器化部署"
-        DOCKER[Docker 容器]
-        PORT_MAP[埠映射]
-        HOST[宿主機]
-        DOCKER --> PORT_MAP
-        PORT_MAP --> HOST
-    end
 ```
 
-## 🛠️ 安裝和配置
+## 🛠️ 安裝和設定
 
 ### 系統要求
 
 #### 最低要求
-
 - **Python**: 3.11 或更高版本
-- **內存**: 512MB 可用內存
-- **磁盤**: 100MB 可用空間
-- **網路**: 可訪問的網路連接
+- **記憶體**: 512MB 可用記憶體
+- **磁碟**: 100MB 可用空間
+- **網路**: 可用的網路連線
 - **瀏覽器**: 支援 Web Audio API 的現代瀏覽器（v2.4.3 音效功能）
 
-#### 推薦配置
-
+#### 建議配備
 - **Python**: 3.12+
-- **內存**: 1GB+ 可用內存
-- **磁盤**: 500MB+ 可用空間（包含音效文件存儲）
+- **記憶體**: 1GB+ 可用記憶體
+- **磁碟**: 500MB+ 可用空間（包含音效檔案儲存）
 - **CPU**: 2 核心或更多
 - **瀏覽器**: Chrome 90+, Firefox 88+, Safari 14+（完整功能支援）
 
 ### 安裝方式
 
-#### 1. 使用 uvx（推薦）
+套件提供 `mcp-feedback-enhanced` 指令（另有相容別名 `interactive-feedback-mcp`）。不帶子命令時啟動 MCP 伺服器（stdio），通常由 IDE 依 MCP 設定啟動，不需要手動常駐；Web 服務在 AI 第一次呼叫 `interactive_feedback` 時才啟動。
 
+#### 1. 使用 uvx（建議）
 ```bash
-# 直接運行
-uvx mcp-feedback-enhanced@latest web
+# 啟動 MCP 伺服器（等同 `server` 子命令）
+uvx mcp-feedback-enhanced@latest
 
 # 指定版本
-uvx mcp-feedback-enhanced@2.4.3 web
+uvx mcp-feedback-enhanced@2.8.4
+
+# 不經 MCP 用戶端，單獨測試 Web UI
+uvx mcp-feedback-enhanced@latest test --web
 ```
 
 #### 2. 使用 pip
-
 ```bash
 # 安裝
 pip install mcp-feedback-enhanced
 
-# 運行
-mcp-feedback-enhanced web
+# 執行
+mcp-feedback-enhanced
 ```
 
-#### 3. 從源碼安裝
-
+#### 3. 從原始碼安裝
 ```bash
-# 克隆倉庫
+# 複製儲存庫
 git clone https://github.com/Minidoracat/mcp-feedback-enhanced.git
 cd mcp-feedback-enhanced
 
 # 使用 uv 安裝
 uv sync
 
-# 運行
-uv run python -m mcp_feedback_enhanced web
+# 執行
+uv run python -m mcp_feedback_enhanced
 ```
 
-## 🌍 環境配置
+## 🌍 環境設定
 
-### 環境檢測機制
+### 環境偵測機制
 
 ```mermaid
 flowchart TD
-    START[啟動檢測] --> SSH{SSH 環境?}
-    SSH -->|是| SSH_CONFIG[SSH 配置]
-    SSH -->|否| WSL{WSL 環境?}
-    WSL -->|是| WSL_CONFIG[WSL 配置]
-    WSL -->|否| LOCAL_CONFIG[本地配置]
-
-    SSH_CONFIG --> TUNNEL[建立 SSH 隧道]
-    WSL_CONFIG --> WSL_BROWSER[WSL 瀏覽器開啟]
-    LOCAL_CONFIG --> LOCAL_BROWSER[本地瀏覽器開啟]
-
-    TUNNEL --> SUCCESS[部署成功]
-    WSL_BROWSER --> SUCCESS
-    LOCAL_BROWSER --> SUCCESS
+    START[AI 呼叫 interactive_feedback] --> DESKTOP{MCP_DESKTOP_MODE 為 true?}
+    DESKTOP -->|是| APP[啟動桌面應用程式<br/>失敗時改走下方瀏覽器流程]
+    DESKTOP -->|否| TABS{已有連線中的回饋分頁?}
+    TABS -->|是| NOTIFY[送出 session_updated<br/>不另開分頁]
+    TABS -->|否| WSL{WSL 環境?<br/>只在 Linux 上可能成立}
+    WSL -->|是| WSL_BROWSER[依序試 cmd.exe、powershell.exe、wslview<br/>開啟 Windows 瀏覽器]
+    WSL -->|否| LOCAL_BROWSER[Python webbrowser.open]
+    WSL_BROWSER --> RESULT{開啟成功?}
+    LOCAL_BROWSER --> RESULT
+    RESULT -->|是| SUCCESS[瀏覽器顯示回饋頁面]
+    RESULT -->|否| NOTICE[stderr 印出網址<br/>請使用者手動開啟]
 ```
 
-### 1. 本地環境部署
+SSH、Codespaces、Remote Containers、Docker、Windows 遠端桌面、沒有 `DISPLAY` 的 Linux 會被 `is_remote_environment()` 判定為遠端，但這個結果只寫進除錯日誌與 `get_system_info` 的輸出，不影響上面的開啟流程，也不會建立 SSH 隧道。
+
+### 1. 本機環境部署
 
 **特點**:
-
-- 直接在本地機器運行
-- 自動開啟本地瀏覽器
+- 直接在本機執行
+- AI 呼叫 `interactive_feedback` 時開啟本機瀏覽器；已有連線中的回饋分頁時改為通知該分頁更新內容，不另開新分頁
 - 最簡單的部署方式
 
-**配置**:
-
+**設定**:
 ```bash
-# 運行命令
-mcp-feedback-enhanced web
+# 由 IDE 依 MCP 設定啟動，或手動執行
+uvx mcp-feedback-enhanced@latest
 
-# 自動檢測並開啟瀏覽器
-# 默認地址: http://localhost:8000
+# 預設網址: http://127.0.0.1:8765
+# 可用 MCP_WEB_HOST、MCP_WEB_PORT 調整；埠被佔用時會改用附近的可用埠
 ```
 
-### 2. SSH 遠程環境部署
+### 2. SSH 遠端環境部署
 
 **特點**:
+- 在遠端伺服器執行 MCP 伺服器與 Web 服務
+- 不會自動建立 SSH 隧道，需自行設定埠轉發，再用本機瀏覽器開啟
+- 遠端無法開啟瀏覽器時，伺服器會在 stderr 印出網址，供手動開啟
 
-- 在遠程服務器運行服務
-- 自動建立 SSH 隧道
-- 本地瀏覽器訪問遠程服務
+**設定步驟**:
 
-**配置步驟**:
-
-1. **在遠程服務器安裝**:
-
+1. **在遠端伺服器安裝**:
 ```bash
-# SSH 連接到遠程服務器
+# SSH 連線到遠端伺服器
 ssh user@remote-server
 
 # 安裝服務
 pip install mcp-feedback-enhanced
 ```
 
-2. **運行服務**:
-
-```bash
-# 在遠程服務器運行
-mcp-feedback-enhanced web --host 0.0.0.0 --port 8000
+2. **固定埠號**（在 MCP 設定的 `env` 中設定）:
+```json
+{
+    "MCP_WEB_PORT": "8765"
+}
 ```
 
-3. **建立 SSH 隧道**（自動或手動）:
+`MCP_WEB_HOST` 請維持預設的 `127.0.0.1`。Web UI 與 `/ws` 端點沒有認證機制，設成 `0.0.0.0` 等於讓能連到該埠的任何人讀取會話內容並提交回饋。
 
+3. **建立 SSH 埠轉發**:
 ```bash
-# 手動建立隧道（如果自動檢測失敗）
-ssh -L 8000:localhost:8000 user@remote-server
+ssh -L 8765:127.0.0.1:8765 user@remote-server
 ```
 
 ### 3. WSL 環境部署
 
 **特點**:
+- 在 WSL 中執行 MCP 伺服器與 Web 服務
+- 只在 Linux 上判斷是否為 WSL：`/proc/version` 含 `microsoft` 或 `wsl`、設了 `WSL_DISTRO_NAME`／`WSL_INTEROP`／`WSLENV`，或存在 `/mnt/c`、`/mnt/d`、`/proc/sys/fs/binfmt_misc/WSLInterop`；原生 Windows 即使設了 `WSLENV` 也不算 WSL
+- 偵測到 WSL 時依序用 `cmd.exe /c start`、`powershell.exe Start-Process`、`wslview` 開啟 Windows 瀏覽器；三種都失敗時在 stderr 印出網址
 
-- 在 WSL 子系統中運行
-- 自動開啟 Windows 瀏覽器
-- 跨系統無縫集成
+**設定**:
+```bash
+# 在 WSL 中執行（通常由 IDE 依 MCP 設定啟動）
+uvx mcp-feedback-enhanced@latest
+```
 
-**配置**:
+## ⚙️ 設定選項
+
+### 命令列參數
 
 ```bash
-# 在 WSL 中運行
-mcp-feedback-enhanced web
-
-# 自動檢測 WSL 環境並開啟 Windows 瀏覽器
+mcp-feedback-enhanced [server | test (--web | --desktop) | version]
 ```
 
-### 4. 容器化部署
+| 子命令／參數 | 描述 |
+|------|------|
+| （無）或 `server` | 啟動 MCP 伺服器（stdio） |
+| `test --web` | 啟動 Web UI 測試並持續執行 |
+| `test --desktop` | 啟動桌面應用程式 |
+| `version` | 顯示版本資訊 |
 
-#### Docker 部署
-
-```dockerfile
-# Dockerfile
-FROM python:3.12-slim
-
-WORKDIR /app
-COPY . .
-
-RUN pip install mcp-feedback-enhanced
-
-EXPOSE 8000
-
-CMD ["mcp-feedback-enhanced", "web", "--host", "0.0.0.0", "--port", "8000"]
-```
-
-```bash
-# 構建和運行
-docker build -t mcp-feedback-enhanced .
-docker run -p 8000:8000 mcp-feedback-enhanced
-```
-
-#### Docker Compose
-
-```yaml
-# docker-compose.yml
-version: "3.8"
-
-services:
-  mcp-feedback:
-    build: .
-    ports:
-      - "8000:8000"
-    environment:
-      - ENVIRONMENT=docker
-    volumes:
-      - ./projects:/app/projects
-    restart: unless-stopped
-```
-
-## ⚙️ 配置選項
-
-### 命令行參數
-
-```bash
-mcp-feedback-enhanced web [OPTIONS]
-```
-
-| 參數                  | 類型   | 預設值      | 描述                                  |
-| --------------------- | ------ | ----------- | ------------------------------------- |
-| `--host`              | `str`  | `localhost` | 綁定的主機地址                        |
-| `--port`              | `int`  | `8000`      | 服務埠號                              |
-| `--debug`             | `bool` | `False`     | 啟用調試模式                          |
-| `--no-browser`        | `bool` | `False`     | 不自動開啟瀏覽器                      |
-| `--timeout`           | `int`  | `604800`    | 預設會話超時時間（秒，默認一週）      |
-| `--audio-enabled`     | `bool` | `True`      | 啟用音效通知（v2.4.3 新增）           |
-| `--session-retention` | `int`  | `72`        | 會話歷史保存時間（小時，v2.4.3 新增） |
+`test` 不帶 `--web` 或 `--desktop` 時只印出說明並以狀態碼 1 結束。主機、埠、除錯模式沒有命令列參數，一律用下方環境變數設定。
 
 ### 環境變數
 
+| 變數 | 用途 | 預設值 |
+|------|------|--------|
+| `MCP_DEBUG` | `true`/`1`/`yes`/`on` 時把除錯日誌寫到 stderr | 關閉 |
+| `MCP_WEB_HOST` | Web 服務綁定的主機 | `127.0.0.1` |
+| `MCP_WEB_PORT` | Web 服務埠，`1024`-`65535`；`0` 表示由系統分配 | `8765` |
+| `MCP_DESKTOP_MODE` | `true` 時改用桌面應用程式 | 關閉 |
+| `MCP_LANGUAGE` | 強制指定網頁介面語言與回給 AI 的錯誤訊息語言；只接受 `zh-TW`、`zh-CN`、`en`，其他值視同未設定。設定後介面的語言切換只在目前頁面有效，不寫進 `ui_settings.json` | 未設定 |
+| `MCP_GZIP_MIN_SIZE` | 回應超過此位元組數才 Gzip 壓縮 | `1000` |
+| `MCP_GZIP_LEVEL` | Gzip 壓縮等級 | `6` |
+| `MCP_STATIC_CACHE_AGE` | `/static/` 的快取秒數 | `3600` |
+| `MCP_API_CACHE_AGE` | `/api/` 的快取秒數，`0` 表示不加快取標頭 | `0` |
+
 ```bash
-# 設置環境變數
-export MCP_FEEDBACK_HOST=0.0.0.0
-export MCP_FEEDBACK_PORT=9000
-export MCP_FEEDBACK_DEBUG=true
-export MCP_FEEDBACK_TIMEOUT=604800
-export MCP_FEEDBACK_AUDIO_ENABLED=true
-export MCP_FEEDBACK_SESSION_RETENTION=72
+# 範例
+export MCP_WEB_PORT=9000
+export MCP_DEBUG=true
+export MCP_LANGUAGE=en   # 只接受 zh-TW、zh-CN、en
 ```
 
-### 配置文件
+### 設定檔
 
-```json
-// config.json
-{
-  "server": {
-    "host": "localhost",
-    "port": 8000,
-    "debug": false
-  },
-  "session": {
-    "timeout": 604800,
-    "max_connections": 5
-  },
-  "ui": {
-    "default_language": "zh-TW",
-    "theme": "light"
-  },
-  "audio": {
-    "enabled": true,
-    "default_volume": 75,
-    "max_custom_audios": 20,
-    "max_file_size_mb": 2
-  },
-  "session_history": {
-    "retention_hours": 72,
-    "max_retention_hours": 168,
-    "privacy_level": "full",
-    "auto_cleanup": true
-  }
-}
-```
+沒有 `config.json`。Web UI 的設定由瀏覽器端 `SettingsManager` 透過 HTTP API 存到 `~/.config/mcp-feedback-enhanced/`：
+
+| 檔案 | 內容 | 讀寫方式 |
+|------|------|----------|
+| `ui_settings.json` | 介面設定，包含提示詞（`promptSettings`）、音效與自訂音效（`audioNotificationEnabled`、`audioNotificationVolume`、`selectedAudioId`、`customAudios`）、會話歷史儲存期限（`sessionHistoryRetentionHours`）、使用者訊息記錄（`userMessageRecordingEnabled`、`userMessagePrivacyLevel`）、輸入框高度（`combinedFeedbackTextHeight`）、會話逾時（`sessionTimeoutEnabled`、`sessionTimeoutSeconds`）、日誌等級（`logLevel`） | `GET /api/load-settings`、`POST /api/save-settings`、`POST /api/clear-settings`、`POST /api/log-level` |
+| `session_history.json` | 會話歷史 | `GET /api/load-session-history`、`POST /api/save-session-history` |
+
+介面語言存在 `ui_settings.json` 的 `language`，只有使用者在介面切換語言時才寫入（第一次開頁不會把瀏覽器語言寫進去）：沒有設定 `MCP_LANGUAGE` 時，切換結果寫進這裡，「重設設定」會把它從檔案移除；設定 `MCP_LANGUAGE` 時，任何操作都不改這個值（改其他設定或重設設定時保留檔案原本的 `language`）。舊版留下的 `language.json` 已不再讀取，不需要手動刪除。
+
+瀏覽器 localStorage 只存瀏覽器通知設定（`notificationsEnabled`、`notificationTriggerMode`，見 `notification-manager.js`），介面語言不在 localStorage。
 
 ## 🆕 v2.4.3 版本部署考慮
 
 ### 音效通知系統部署
 
 #### 瀏覽器相容性檢查
-
 ```javascript
 // 檢查 Web Audio API 支援
 function checkAudioSupport() {
-  if (typeof Audio === "undefined") {
-    console.warn("Web Audio API 不支援，音效功能將被停用");
-    return false;
-  }
-  return true;
+    if (typeof Audio === 'undefined') {
+        console.warn('Web Audio API 不支援，音效功能將被停用');
+        return false;
+    }
+    return true;
 }
 ```
 
-#### 音效文件存儲配置
-
-```json
-{
-  "audio_storage": {
-    "type": "localStorage",
-    "max_size_mb": 10,
-    "compression": true,
-    "fallback_enabled": true
-  }
-}
-```
+#### 音效檔案儲存
+沒有獨立的音效儲存設定。自訂音效轉成 Base64 後存在 `ui_settings.json` 的 `customAudios`，接受 `audio/mp3`、`audio/mpeg`、`audio/wav`、`audio/ogg`。程式沒有檔案大小或數量上限，上傳大檔會讓 `ui_settings.json` 跟著變大。
 
 #### 自動播放政策處理
-
 ```bash
 # 部署時需要考慮瀏覽器自動播放限制
-# Chrome: 需要用戶交互後才能播放音效
+# Chrome: 需要使用者互動後才能播放音效
 # Firefox: 預設允許音效播放
-# Safari: 需要用戶手勢觸發
+# Safari: 需要使用者手勢觸發
 ```
 
 ### 會話管理重構部署
 
-#### localStorage 容量規劃
+#### 會話歷史儲存
+會話歷史存在伺服器端的 `~/.config/mcp-feedback-enhanced/session_history.json`，由前端經 `POST /api/save-session-history` 寫入、`GET /api/load-session-history` 讀取，不佔用瀏覽器 localStorage。載入時會移除超過儲存期限的會話；儲存期限是設定 `sessionHistoryRetentionHours`，介面可選 24、72、168、720 小時，預設 72。
 
-```javascript
-// 估算存儲需求
-const estimatedStorage = {
-  sessions_per_day: 50,
-  average_session_size_kb: 5,
-  retention_days: 3,
-  total_size_mb: (50 * 5 * 3) / 1024, // 約 0.73 MB
-};
-```
+#### 隱私設定
+隱私相關設定都存在 `ui_settings.json`：
 
-#### 隱私設定配置
+| 設定鍵 | 可選值 | 預設值 |
+|--------|--------|--------|
+| `userMessageRecordingEnabled` | `true`/`false` | `true` |
+| `userMessagePrivacyLevel` | `full`、`basic`、`disabled` | `full` |
 
-```json
-{
-  "privacy_defaults": {
-    "user_message_recording": "full",
-    "retention_hours": 72,
-    "auto_cleanup": true,
-    "export_enabled": true
-  }
-}
-```
-
-### 智能記憶功能部署
+### 智慧記憶功能部署
 
 #### ResizeObserver 支援檢查
-
 ```javascript
 // 檢查 ResizeObserver 支援
-if (typeof ResizeObserver === "undefined") {
-  console.warn("ResizeObserver 不支援，高度記憶功能將使用 fallback");
-  // 使用 window.resize 事件作為 fallback
+if (typeof ResizeObserver === 'undefined') {
+    console.warn('ResizeObserver 不支援，高度記憶功能將使用 fallback');
+    // 使用 window.resize 事件作為 fallback
 }
 ```
 
-#### 設定存儲優化
+#### 設定儲存
+輸入框高度在調整後延遲 500 毫秒（debounce）寫入 `ui_settings.json` 的 `combinedFeedbackTextHeight`，預設 150 像素；沒有其他可調整的記憶設定。
 
-```json
-{
-  "memory_settings": {
-    "debounce_delay_ms": 500,
-    "max_stored_heights": 10,
-    "cleanup_interval_hours": 24
-  }
-}
-```
-
-## 🔧 運維管理
+## 🔧 維運管理
 
 ### 服務監控
 
-#### 健康檢查端點
+#### 服務狀態檢查
+沒有 `/health` 端點。Web 服務啟動後（AI 第一次呼叫 `interactive_feedback` 之後），可用 `GET /api/session-status` 確認服務與目前會話：
 
 ```bash
-# 檢查服務狀態
-curl http://localhost:8000/health
+curl http://127.0.0.1:8765/api/session-status
+```
 
-# 響應示例
+```json
 {
-    "status": "healthy",
-    "version": "2.4.3",
-    "uptime": "2h 30m 15s",
-    "active_sessions": 1,
-    "features": {
-        "audio_notifications": true,
-        "session_history": true,
-        "smart_memory": true
-    },
-    "storage": {
-        "session_history_count": 25,
-        "custom_audio_count": 3,
-        "localStorage_usage_mb": 1.2
+    "has_session": true,
+    "status": "active",
+    "session_info": {
+        "project_directory": "/path/to/project",
+        "summary": "程式碼審查完成",
+        "feedback_completed": false
     }
 }
 ```
 
+沒有活躍會話時回傳 `has_session: false`、`status: "no_session"`。
+
 #### 日誌監控
+程式沒有寫日誌檔。設定 `MCP_DEBUG=true` 時，除錯訊息寫到 stderr；預設不輸出，避免干擾 MCP 的 stdio 通訊。
 
-```python
-# 日誌配置
-import logging
+### 效能調優
 
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.FileHandler('mcp-feedback.log'),
-        logging.StreamHandler()
-    ]
-)
-```
-
-### 性能調優
-
-#### 內存優化
-
-```python
-# 會話清理配置
-SESSION_CLEANUP_INTERVAL = 300  # 5分鐘
-SESSION_TIMEOUT = 600  # 10分鐘
-MAX_CONCURRENT_SESSIONS = 10
-```
-
-#### 網路優化
-
-```python
-# WebSocket 配置
-WEBSOCKET_PING_INTERVAL = 30
-WEBSOCKET_PING_TIMEOUT = 10
-MAX_WEBSOCKET_CONNECTIONS = 50
-```
+會話清理與 WebSocket 連線沒有可調整的設定；可用環境變數調整的只有 Gzip 門檻、Gzip 壓縮等級與快取時間（`MCP_GZIP_MIN_SIZE`、`MCP_GZIP_LEVEL`、`MCP_STATIC_CACHE_AGE`、`MCP_API_CACHE_AGE`，見上方環境變數表）。
 
 ### 故障排除
 
@@ -450,235 +311,149 @@ MAX_WEBSOCKET_CONNECTIONS = 50
 **v2.4.3 新增問題**：
 
 1. **音效無法播放**
-
 ```bash
 # 檢查瀏覽器自動播放政策
-# 解決方案：用戶需要先與頁面交互
-console.log('請點擊頁面任意位置以啟用音效功能');
+# 解決方案：使用者需要先與頁面互動
+console.log('請點選頁面任意位置以啟用音效功能');
 
-# 檢查音效文件格式
+# 檢查音效檔案格式
 # 支援格式：MP3, WAV, OGG
-# 最大文件大小：2MB
+# 程式沒有限制檔案大小
 ```
 
 2. **會話歷史丟失**
-
 ```bash
-# 檢查 localStorage 容量
-# 解決方案：清理過期數據或增加保存期限
-localStorage.getItem('sessionHistory');
+# 會話歷史存在伺服器端，不在 localStorage
+cat ~/.config/mcp-feedback-enhanced/session_history.json
 
-# 檢查隱私設定
-# 確認用戶訊息記錄等級設定正確
+# 檢查儲存期限：超過 ui_settings.json 的 sessionHistoryRetentionHours（預設 72 小時）的會話會在載入時被移除
+# 檢查隱私設定：userMessageRecordingEnabled 為 false 或 userMessagePrivacyLevel 為 disabled 時不記錄使用者訊息
 ```
 
 3. **輸入框高度不記憶**
-
 ```bash
 # 檢查 ResizeObserver 支援
 if (typeof ResizeObserver === 'undefined') {
     console.warn('瀏覽器不支援 ResizeObserver');
 }
 
-# 檢查設定存儲
-localStorage.getItem('combinedFeedbackTextHeight');
+# 檢查設定儲存（高度存在 ui_settings.json，不在 localStorage）
+grep combinedFeedbackTextHeight ~/.config/mcp-feedback-enhanced/ui_settings.json
 ```
 
 4. **埠被佔用**
-
 ```bash
 # 檢查埠使用情況
-netstat -tulpn | grep 8000
+netstat -tulpn | grep 8765
 
-# 解決方案：使用不同埠
-mcp-feedback-enhanced web --port 8001
+# 偏好埠被佔用時，若佔用者是本專案或 uvicorn/fastapi 的 Python 行程，會先嘗試結束它；
+# 否則自動往上（最多 100 個）再往下尋找可用埠。要固定改用其他埠：
+MCP_WEB_PORT=8766 uvx mcp-feedback-enhanced@latest
 ```
 
-2. **瀏覽器無法開啟**
-
+5. **瀏覽器無法開啟**
 ```bash
-# 手動開啟瀏覽器
-mcp-feedback-enhanced web --no-browser
-# 然後手動訪問 http://localhost:8000
+# 無法自動開啟時，伺服器會在 stderr 印出「無法自動開啟瀏覽器，請手動開啟：<網址>」
+# 依該網址手動開啟即可（預設 http://127.0.0.1:8765）
 ```
 
-3. **SSH 隧道失敗**
-
+6. **SSH 埠轉發失敗**
 ```bash
-# 手動建立隧道
-ssh -L 8000:localhost:8000 user@remote-server
+# 手動建立埠轉發
+ssh -L 8765:127.0.0.1:8765 user@remote-server
 
-# 或使用不同埠
-ssh -L 8001:localhost:8000 user@remote-server
+# 本機 8765 已被佔用時，改用其他本機埠
+ssh -L 8766:127.0.0.1:8765 user@remote-server
 ```
 
-#### 調試模式
-
+#### 除錯模式
 ```bash
-# 啟用詳細日誌
-mcp-feedback-enhanced web --debug
-
-# 查看詳細錯誤信息
-export PYTHONPATH=.
-python -m mcp_feedback_enhanced.debug
+# 啟用詳細日誌（寫到 stderr）
+MCP_DEBUG=true uvx mcp-feedback-enhanced@latest test --web
 ```
 
-### 安全配置
+### 安全設定
 
-#### 生產環境安全
+#### 存取控制
+程式沒有 CORS 設定，也沒有認證機制。目前的防護只擋跨站的瀏覽器請求：
+- `/ws` 與 `/api/*` 的非 GET/HEAD/OPTIONS 請求會檢查 Origin：瀏覽器帶來的 Origin 必須指向本服務（或是桌面應用程式的來源），否則 `/ws` 以代碼 4003 關閉、`/api/*` 回 403；沒有帶 Origin 的非瀏覽器用戶端直接放行
+- `/api/*` 的非 GET/HEAD/OPTIONS 請求還要求 `Content-Type: application/json`，不符回 415
 
-```python
-# 限制 CORS
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["https://yourdomain.com"],
-    allow_credentials=True,
-    allow_methods=["GET", "POST"],
-    allow_headers=["*"],
-)
+因此 `MCP_WEB_HOST` 請維持預設的 `127.0.0.1`。
 
-# 添加安全標頭
-@app.middleware("http")
-async def add_security_headers(request, call_next):
-    response = await call_next(request)
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["X-Frame-Options"] = "DENY"
-    response.headers["X-XSS-Protection"] = "1; mode=block"
-    return response
-```
-
-#### 防火牆配置
-
-```bash
-# Ubuntu/Debian
-sudo ufw allow 8000/tcp
-
-# CentOS/RHEL
-sudo firewall-cmd --permanent --add-port=8000/tcp
-sudo firewall-cmd --reload
-```
+#### 防火牆設定
+預設只綁定 `127.0.0.1`，不需要也不應該在防火牆開放 Web 服務埠；遠端使用請改用 SSH 埠轉發。
 
 ## 📊 監控和指標
 
-### 系統指標
+程式沒有對外提供指標端點，以下是部署時值得自行觀察的項目，不是程式內建的指標。
 
+### 系統指標
 - CPU 使用率
-- 內存使用量
-- 網路連接數
+- 記憶體使用量
+- 網路連線數
 - 活躍會話數
 
 ### 業務指標
-
-- 會話創建率
+- 會話建立率
 - 回饋提交率
 - 平均回應時間
 - 錯誤率
 
 ### v2.4.3 新增指標
-
 - 音效播放成功率
-- 會話歷史存儲使用量
+- 會話歷史儲存使用量
 - 自訂音效上傳數量
 - 輸入框高度調整頻率
-- localStorage 使用量
+- `session_history.json`、`ui_settings.json` 的檔案大小
 
-### 監控工具集成
-
-```python
-# Prometheus 指標
-from prometheus_client import Counter, Histogram, Gauge
-
-session_counter = Counter('mcp_sessions_total', 'Total sessions created')
-response_time = Histogram('mcp_response_time_seconds', 'Response time')
-active_sessions = Gauge('mcp_active_sessions', 'Active sessions')
-
-# v2.4.3 新增指標
-audio_plays = Counter('mcp_audio_plays_total', 'Total audio notifications played')
-audio_errors = Counter('mcp_audio_errors_total', 'Total audio playback errors')
-session_history_size = Gauge('mcp_session_history_size_bytes', 'Session history storage size')
-custom_audio_count = Gauge('mcp_custom_audio_count', 'Number of custom audio files')
-height_adjustments = Counter('mcp_height_adjustments_total', 'Total textarea height adjustments')
-```
+### 監控工具整合
+程式沒有 Prometheus 或其他監控工具的整合。
 
 ---
 
 ## 🔄 版本升級指南
 
-### 從 v2.4.2 升級到 v2.4.3
+### 升級到新版本
 
-#### 1. 備份現有數據
-
+#### 1. 備份現有資料
 ```bash
-# 備份用戶設定
-cp ~/.mcp-feedback/settings.json ~/.mcp-feedback/settings.json.backup
-
-# 備份提示詞數據
-cp ~/.mcp-feedback/prompts.json ~/.mcp-feedback/prompts.json.backup
+# 介面設定（含提示詞、音效、自訂音效）與會話歷史都在這個資料夾
+cp ~/.config/mcp-feedback-enhanced/ui_settings.json ~/.config/mcp-feedback-enhanced/ui_settings.json.backup
+cp ~/.config/mcp-feedback-enhanced/session_history.json ~/.config/mcp-feedback-enhanced/session_history.json.backup
 ```
 
 #### 2. 升級軟體
-
 ```bash
-# 使用 uvx 升級
-uvx mcp-feedback-enhanced@2.4.3 web
+# uvx：MCP 設定的 args 使用 mcp-feedback-enhanced@latest 時，重啟 MCP 伺服器即會使用最新版
 
 # 或使用 pip 升級
-pip install --upgrade mcp-feedback-enhanced==2.4.3
+pip install --upgrade mcp-feedback-enhanced
 ```
 
-#### 3. 驗證新功能
-
+#### 3. 驗證版本
 ```bash
-# 檢查音效功能
-curl http://localhost:8000/health | jq '.features.audio_notifications'
-
-# 檢查會話歷史功能
-curl http://localhost:8000/health | jq '.features.session_history'
-
-# 檢查智能記憶功能
-curl http://localhost:8000/health | jq '.features.smart_memory'
+uvx mcp-feedback-enhanced@latest version
 ```
 
-#### 4. 配置遷移
+#### 4. 設定遷移
+不需要手動遷移。前端載入 `ui_settings.json` 時會與預設值合併，檔案裡沒有的設定鍵直接使用預設值，例如：
 
 ```json
-// 新增的配置項目會自動使用預設值
 {
-  "audio": {
-    "enabled": true,
-    "volume": 75,
-    "selectedAudioId": "default-beep"
-  },
-  "sessionHistory": {
-    "retentionHours": 72,
-    "privacyLevel": "full"
-  },
-  "smartMemory": {
-    "heightMemoryEnabled": true
-  }
+    "audioNotificationEnabled": false,
+    "audioNotificationVolume": 50,
+    "selectedAudioId": "default-beep",
+    "sessionHistoryRetentionHours": 72,
+    "userMessagePrivacyLevel": "full",
+    "combinedFeedbackTextHeight": 150
 }
 ```
 
 ### 回滾指南
 
-如果需要回滾到 v2.4.2：
+把 MCP 設定 `args` 的 `mcp-feedback-enhanced@latest` 改成固定版本（例如 `mcp-feedback-enhanced@2.8.0`），然後重啟 MCP 伺服器。不要釘到 2.6.0 或更早的版本（含未認證命令執行漏洞，見 [SECURITY.md](../../SECURITY.md)）。需要時再把備份的設定檔複製回去：
 
 ```bash
-# 停止服務
-pkill -f mcp-feedback-enhanced
-
-# 安裝舊版本
-pip install mcp-feedback-enhanced==2.4.2
-
-# 恢復備份設定
-cp ~/.mcp-feedback/settings.json.backup ~/.mcp-feedback/settings.json
-
-# 重新啟動服務
-mcp-feedback-enhanced web
+cp ~/.config/mcp-feedback-enhanced/ui_settings.json.backup ~/.config/mcp-feedback-enhanced/ui_settings.json
 ```
-
----
-
-**版本**: 2.4.3 **最後更新**: 2025 年 6 月 14 日 **維護者**: Minidoracat **新功
-能**: 音效通知系統、會話管理重構、智能記憶功能、一鍵複製 **完成**: 架構文檔體系
-已更新完成，包含 v2.4.3 版本的完整技術文檔和部署指南。

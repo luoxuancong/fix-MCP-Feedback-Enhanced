@@ -10,12 +10,14 @@ import json
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 from fastapi import Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from ... import __version__
 from ...debug import web_debug_log as debug_log
+from ...i18n import get_forced_language
 from ..constants import get_message_code as get_msg_code
 
 
@@ -45,6 +47,78 @@ def load_user_layout_settings() -> str:
         return "combined-vertical"
 
 
+# 瀏覽器不受 same-origin policy 限制地開啟 WebSocket，因此 /ws 必須自行驗證 Origin，
+# 否則惡意網頁可從使用者瀏覽器連上本機服務（Cross-Site WebSocket Hijacking）。
+# 跨站網頁同樣能以 CORS simple request 對 /api/* 送出 POST（讀不到回應但會生效），
+# 所以會改狀態的 HTTP 請求也走同一個檢查（GHSA-x999-258q-h9mh）。
+# 桌面應用與非瀏覽器客戶端不會送 Origin，這種情況放行。
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
+# Tauri WebView 依平台使用不同的自訂 scheme
+_DESKTOP_ORIGINS = frozenset(
+    {
+        "tauri://localhost",
+        "https://tauri.localhost",
+        "http://tauri.localhost",
+    }
+)
+
+
+def is_allowed_origin(origin: str, host: str, port: int, host_header: str) -> bool:
+    """判斷瀏覽器請求的 Origin 是否可信（/ws 與會改狀態的 HTTP 請求共用）
+
+    Args:
+        origin: 請求的 Origin header（空字串代表未提供）
+        host: 伺服器綁定的主機
+        port: 伺服器綁定的埠
+        host_header: 請求的 Host header，綁定 0.0.0.0 / :: 時用來比對 Origin
+
+    Returns:
+        bool: True 表示允許
+    """
+    # 非瀏覽器客戶端（桌面應用、CLI 工具）不會帶 Origin
+    if not origin:
+        return True
+
+    if origin in _DESKTOP_ORIGINS:
+        return True
+
+    parts = urlsplit(origin)
+    if parts.scheme not in ("http", "https"):
+        return False
+
+    # 埠必須與本服務一致，這能擋掉 http://evil.example 之類的來源
+    try:
+        origin_port = parts.port
+    except ValueError:
+        return False
+    if origin_port != port:
+        return False
+
+    hostname = (parts.hostname or "").lower()
+    if hostname in _LOOPBACK_HOSTS:
+        return True
+
+    if host in ("0.0.0.0", "::"):
+        # 綁定萬用位址時無法預知對外位址：Origin 必須正是瀏覽器連上的 host:port。
+        # 只比埠會放行任何同埠的外站（GHSA-x999-258q-h9mh）
+        target = urlsplit(f"//{host_header}")
+        try:
+            target_port = target.port
+        except ValueError:
+            return False
+        target_hostname = (target.hostname or "").lower()
+        return bool(hostname) and (hostname, origin_port) == (
+            target_hostname,
+            target_port,
+        )
+
+    return hostname == host.lower()
+
+
+# 不會改狀態的方法；其餘方法打 /api/* 都要通過 reject_cross_site_writes
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
 # 使用統一的訊息代碼系統
 # 從 ..constants 導入的 get_msg_code 函數會處理所有訊息代碼
 # 舊的 key 會自動映射到新的常量
@@ -52,6 +126,30 @@ def load_user_layout_settings() -> str:
 
 def setup_routes(manager: "WebUIManager"):
     """設置路由"""
+
+    @manager.app.middleware("http")
+    async def reject_cross_site_writes(request: Request, call_next):
+        """擋下跨站對 /api/* 的寫入（GHSA-x999-258q-h9mh）
+
+        之後新增的 POST /api/* 也自動受保護，不必各自檢查。
+        跨站網頁不需 preflight 就能送出 text/plain 等 simple request；
+        要求 application/json 會逼它先 preflight，而本服務不核准任何 CORS。
+        """
+        if request.method not in _SAFE_METHODS and request.url.path.startswith("/api/"):
+            origin = request.headers.get("origin", "")
+            host_header = request.headers.get("host", "")
+            if not is_allowed_origin(origin, manager.host, manager.port, host_header):
+                debug_log(f"拒絕來源不受信任的 {request.method} {request.url.path}")
+                return JSONResponse(
+                    status_code=403, content={"error": "Origin not allowed"}
+                )
+            content_type = request.headers.get("content-type", "")
+            if content_type.split(";")[0].strip().lower() != "application/json":
+                return JSONResponse(
+                    status_code=415,
+                    content={"error": "Content-Type must be application/json"},
+                )
+        return await call_next(request)
 
     @manager.app.get("/", response_class=HTMLResponse)
     async def index(request: Request):
@@ -62,12 +160,13 @@ def setup_routes(manager: "WebUIManager"):
         if not current_session:
             # 沒有活躍會話時顯示等待頁面
             return manager.templates.TemplateResponse(
+                request,
                 "index.html",
-                {
-                    "request": request,
+                context={
                     "title": "MCP Feedback Enhanced",
                     "has_session": False,
                     "version": __version__,
+                    "forced_language": get_forced_language(),
                 },
             )
 
@@ -76,15 +175,17 @@ def setup_routes(manager: "WebUIManager"):
         layout_mode = load_user_layout_settings()
 
         return manager.templates.TemplateResponse(
+            request,
             "feedback.html",
-            {
-                "request": request,
+            context={
+                "session_id": current_session.session_id,
                 "project_directory": current_session.project_directory,
                 "summary": current_session.summary,
                 "title": "Interactive Feedback - 回饋收集",
                 "version": __version__,
                 "has_session": True,
                 "layout_mode": layout_mode,
+                "forced_language": get_forced_language(),
             },
         )
 
@@ -172,7 +273,6 @@ def setup_routes(manager: "WebUIManager"):
                 "project_directory": current_session.project_directory,
                 "summary": current_session.summary,
                 "feedback_completed": current_session.feedback_completed.is_set(),
-                "command_logs": current_session.command_logs,
                 "images_count": len(current_session.images),
             }
         )
@@ -258,6 +358,15 @@ def setup_routes(manager: "WebUIManager"):
     @manager.app.websocket("/ws")
     async def websocket_endpoint(websocket: WebSocket, lang: str = "zh-TW"):
         """WebSocket 端點 - 重構後移除 session_id 依賴"""
+        # 先驗證 Origin，避免惡意網頁從使用者瀏覽器劫持此連線（CSWSH）
+        origin = websocket.headers.get("origin", "")
+        if not is_allowed_origin(
+            origin, manager.host, manager.port, websocket.headers.get("host", "")
+        ):
+            debug_log(f"拒絕來源不受信任的 WebSocket 連線: {origin!r}")
+            await websocket.close(code=4003, reason="Origin not allowed")
+            return
+
         # 獲取當前活躍會話
         session = manager.get_current_session()
         if not session:
@@ -274,6 +383,7 @@ def setup_routes(manager: "WebUIManager"):
             debug_log("會話已有 WebSocket 連接，替換為新連接")
 
         session.websocket = websocket
+        session.on_client_connected()
         debug_log(f"WebSocket 連接建立: 當前活躍會話 {session.session_id}")
 
         # 發送連接成功消息
@@ -332,10 +442,12 @@ def setup_routes(manager: "WebUIManager"):
         except Exception as e:
             debug_log(f"WebSocket 錯誤: {e}")
         finally:
-            # 安全清理 WebSocket 連接
+            # 安全清理 WebSocket 連接；若這是會話目前登記的連線，
+            # 啟動斷線寬限，逾期未重連即視為使用者關閉介面（#162）
             current_session = manager.get_current_session()
             if current_session and current_session.websocket == websocket:
                 current_session.websocket = None
+                current_session.on_client_disconnected()
                 debug_log("已清理會話中的 WebSocket 連接")
 
     @manager.app.post("/api/save-settings")
@@ -626,12 +738,6 @@ async def handle_websocket_message(manager: "WebUIManager", session, data: dict)
         settings = data.get("settings", {})
         await session.submit_feedback(feedback, images, settings)
 
-    elif message_type == "run_command":
-        # 執行命令
-        command = data.get("command", "")
-        if command.strip():
-            await session.run_command(command)
-
     elif message_type == "get_status":
         # 獲取會話狀態
         if session.websocket:
@@ -661,8 +767,9 @@ async def handle_websocket_message(manager: "WebUIManager", session, data: dict)
                 debug_log(f"發送心跳回應失敗: {e}")
 
     elif message_type == "user_timeout":
-        # 用戶設置的超時已到
+        # 用戶設置的超時已到。先寫明原因：wait_for_feedback 會把它原樣回給 AI
         debug_log(f"收到用戶超時通知: {session.session_id}")
+        session.status_message = "使用者設定的會話逾時"
         # 清理會話資源
         await session._cleanup_resources_on_timeout()
         # 重構：不再自動停止服務器，保持服務器運行以支援持久性
@@ -678,21 +785,10 @@ async def handle_websocket_message(manager: "WebUIManager", session, data: dict)
         debug_log(f"收到超時設定更新: {settings}")
         if settings.get("enabled"):
             session.update_timeout_settings(
-                enabled=True, timeout_seconds=settings.get("seconds", 604800)
+                enabled=True, timeout_seconds=settings.get("seconds", 3600)
             )
         else:
             session.update_timeout_settings(enabled=False)
 
     else:
         debug_log(f"未知的消息類型: {message_type}")
-
-
-async def _delayed_server_stop(manager: "WebUIManager"):
-    """延遲停止服務器"""
-    import asyncio
-
-    await asyncio.sleep(5)  # 等待 5 秒讓前端有時間關閉
-    from ..main import stop_web_ui
-
-    stop_web_ui()
-    debug_log("Web UI 服務器已因用戶超時而停止")

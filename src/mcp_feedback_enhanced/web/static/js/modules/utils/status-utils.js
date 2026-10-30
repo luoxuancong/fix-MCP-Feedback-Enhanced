@@ -31,9 +31,9 @@
                     'timeout': '已逾時',
                     'error': '錯誤',
                     'expired': '已過期',
-                    'connecting': '連接中',
-                    'connected': '已連接',
-                    'disconnected': '已斷開',
+                    'connecting': '連線中',
+                    'connected': '已連線',
+                    'disconnected': '已斷線',
                     'processing': '處理中',
                     'ready': '就緒',
                     'closed': '已關閉'
@@ -70,11 +70,11 @@
             if (!window.i18nManager) {
                 // 回退到硬編碼文字
                 const fallbackMap = {
-                    'connecting': '連接中',
-                    'connected': '已連接',
-                    'disconnected': '已斷開',
-                    'reconnecting': '重連中',
-                    'error': '連接錯誤'
+                    'connecting': '連線中',
+                    'connected': '已連線',
+                    'disconnected': '已斷線',
+                    'reconnecting': '重新連線中',
+                    'error': '連線錯誤'
                 };
                 return fallbackMap[status] || status;
             }
@@ -84,7 +84,7 @@
                 'connecting': 'connectionMonitor.connecting',
                 'connected': 'connectionMonitor.connected',
                 'disconnected': 'connectionMonitor.disconnected',
-                'reconnecting': 'connectionMonitor.reconnecting',
+                'reconnecting': 'status.reconnecting', // connectionMonitor.reconnecting 含 {attempt}，這裡沒有次數可代入
                 'error': 'status.error'
             };
 
@@ -330,67 +330,6 @@
             }
 
             return true;
-        },
-
-        /**
-         * 格式化狀態變更日誌
-         */
-        formatStatusChangeLog: function(oldStatus, newStatus, timestamp) {
-            const oldText = this.getStatusText(oldStatus);
-            const newText = this.getStatusText(newStatus);
-            const timeStr = timestamp ? new Date(timestamp).toLocaleTimeString() : '現在';
-            
-            return `${timeStr}: ${oldText} → ${newText}`;
-        },
-
-        /**
-         * 檢查狀態轉換是否有效
-         */
-        isValidStatusTransition: function(fromStatus, toStatus) {
-            // 定義有效的狀態轉換規則
-            const validTransitions = {
-                'waiting': ['active', 'processing', 'timeout', 'error', 'connected'],
-                'waiting_for_feedback': ['active', 'processing', 'timeout', 'error', 'feedback_submitted'],
-                'active': ['processing', 'feedback_submitted', 'completed', 'timeout', 'error'],
-                'processing': ['completed', 'feedback_submitted', 'error', 'timeout'],
-                'connecting': ['connected', 'error', 'disconnected', 'timeout'],
-                'connected': ['disconnected', 'error', 'reconnecting'],
-                'disconnected': ['connecting', 'reconnecting'],
-                'reconnecting': ['connected', 'error', 'disconnected'],
-                'feedback_submitted': ['completed', 'closed'],
-                'completed': ['closed'],
-                'error': ['connecting', 'waiting', 'closed'],
-                'timeout': ['closed', 'waiting'],
-                'ready': ['active', 'waiting', 'processing']
-            };
-
-            const allowedTransitions = validTransitions[fromStatus];
-            return allowedTransitions ? allowedTransitions.includes(toStatus) : true;
-        },
-
-        /**
-         * 獲取狀態描述
-         */
-        getStatusDescription: function(status) {
-            const descriptions = {
-                'waiting': '系統正在等待用戶提供回饋',
-                'waiting_for_feedback': '系統正在等待用戶提供回饋',
-                'active': '會話正在進行中',
-                'processing': '系統正在處理用戶的回饋',
-                'feedback_submitted': '用戶已提交回饋',
-                'completed': '會話已成功完成',
-                'timeout': '會話因超時而結束',
-                'error': '會話遇到錯誤',
-                'expired': '會話已過期',
-                'connecting': '正在建立連接',
-                'connected': '連接已建立',
-                'disconnected': '連接已斷開',
-                'reconnecting': '正在嘗試重新連接',
-                'ready': '系統已就緒',
-                'closed': '會話已關閉'
-            };
-
-            return descriptions[status] || '未知狀態';
         }
     };
 

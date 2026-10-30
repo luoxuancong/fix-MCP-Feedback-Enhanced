@@ -11,7 +11,6 @@ MCP Feedback Enhanced 伺服器主要模組
 - 環境檢測 (SSH Remote, WSL, Local)
 - 國際化支援
 - 圖片處理與上傳
-- 命令執行與結果展示
 - 專案目錄管理
 
 主要 MCP 工具：
@@ -28,10 +27,11 @@ import io
 import json
 import os
 import sys
+import traceback
+from pathlib import Path
 from typing import Annotated, Any
 
 from fastmcp import FastMCP
-from fastmcp.utilities.types import Image as MCPImage
 from mcp.types import ImageContent, TextContent
 from pydantic import Field
 
@@ -44,6 +44,8 @@ from .utils.error_handler import ErrorHandler, ErrorType
 
 # 導入資源管理器
 from .utils.resource_manager import create_temp_file
+from .web import launch_web_feedback_ui as web_launch
+from .web.utils.browser import is_wsl_environment
 
 
 # ===== 編碼初始化 =====
@@ -52,7 +54,7 @@ def init_encoding():
     try:
         # Windows 特殊處理
         if sys.platform == "win32":
-            import msvcrt
+            import msvcrt  # noqa: PLC0415  # 只有 Windows 有這個模組
 
             # 設置為二進制模式
             msvcrt.setmode(sys.stdin.fileno(), os.O_BINARY)
@@ -112,62 +114,22 @@ SERVER_NAME = "互動式回饋收集 MCP"
 SSH_ENV_VARS = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
 REMOTE_ENV_VARS = ["REMOTE_CONTAINERS", "CODESPACES"]
 
+# interactive_feedback 的 timeout 邊界（秒）
+# 某些客戶端會傳入不合理的小值（見 #212：Cursor 傳過 timeout=1），
+# 導致互動介面還沒來得及使用就超時。這裡在伺服器端鉗制，確保人類有實際可用的時間。
+DEFAULT_FEEDBACK_TIMEOUT = 604800
+MIN_FEEDBACK_TIMEOUT = 60
+MAX_FEEDBACK_TIMEOUT = 604800
+
 
 # 初始化 MCP 服務器
 from . import __version__
 
 
-# 確保 log_level 設定為正確的大寫格式
-fastmcp_settings = {}
-
-# 檢查環境變數並設定正確的 log_level
-env_log_level = os.getenv("FASTMCP_LOG_LEVEL", "").upper()
-if env_log_level in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
-    fastmcp_settings["log_level"] = env_log_level
-else:
-    # 預設使用 INFO 等級
-    fastmcp_settings["log_level"] = "INFO"
-
 mcp: Any = FastMCP(SERVER_NAME)
 
 
 # ===== 工具函數 =====
-def is_wsl_environment() -> bool:
-    """
-    檢測是否在 WSL (Windows Subsystem for Linux) 環境中運行
-
-    Returns:
-        bool: True 表示 WSL 環境，False 表示其他環境
-    """
-    try:
-        # 檢查 /proc/version 文件是否包含 WSL 標識
-        if os.path.exists("/proc/version"):
-            with open("/proc/version") as f:
-                version_info = f.read().lower()
-                if "microsoft" in version_info or "wsl" in version_info:
-                    debug_log("偵測到 WSL 環境（通過 /proc/version）")
-                    return True
-
-        # 檢查 WSL 相關環境變數
-        wsl_env_vars = ["WSL_DISTRO_NAME", "WSL_INTEROP", "WSLENV"]
-        for env_var in wsl_env_vars:
-            if os.getenv(env_var):
-                debug_log(f"偵測到 WSL 環境變數: {env_var}")
-                return True
-
-        # 檢查是否存在 WSL 特有的路徑
-        wsl_paths = ["/mnt/c", "/mnt/d", "/proc/sys/fs/binfmt_misc/WSLInterop"]
-        for path in wsl_paths:
-            if os.path.exists(path):
-                debug_log(f"偵測到 WSL 特有路徑: {path}")
-                return True
-
-    except Exception as e:
-        debug_log(f"WSL 檢測過程中發生錯誤: {e}")
-
-    return False
-
-
 def is_remote_environment() -> bool:
     """
     檢測是否在遠端環境中運行
@@ -278,16 +240,14 @@ def create_feedback_text(feedback_data: dict) -> str:
 
     # 基本回饋內容
     if feedback_data.get("interactive_feedback"):
-        text_parts.append(f"=== 用戶回饋 ===\n{feedback_data['interactive_feedback']}")
-
-    # 命令執行日誌
-    if feedback_data.get("command_logs"):
-        text_parts.append(f"=== 命令執行日誌 ===\n{feedback_data['command_logs']}")
+        text_parts.append(
+            f"=== 使用者回饋 ===\n{feedback_data['interactive_feedback']}"
+        )
 
     # 圖片附件概要
     if feedback_data.get("images"):
         images = feedback_data["images"]
-        text_parts.append(f"=== 圖片附件概要 ===\n用戶提供了 {len(images)} 張圖片：")
+        text_parts.append(f"=== 圖片附件概要 ===\n使用者提供了 {len(images)} 張圖片：")
 
         for i, img in enumerate(images, 1):
             size = img.get("size", 0)
@@ -323,7 +283,7 @@ def create_feedback_text(feedback_data: dict) -> str:
                             else img_base64
                         )
                         img_info += f"\n     Base64 預覽: {preview}"
-                        img_info += f"\n     完整 Base64 長度: {len(img_base64)} 字符"
+                        img_info += f"\n     完整 Base64 長度: {len(img_base64)} 字元"
 
                         # 如果 AI 助手不支援 MCP 圖片，可以提供完整 base64
                         debug_log(f"圖片 {i} Base64 已準備，長度: {len(img_base64)}")
@@ -354,22 +314,28 @@ def create_feedback_text(feedback_data: dict) -> str:
 
         # 添加兼容性說明
         text_parts.append(
-            "\n💡 注意：如果 AI 助手無法顯示圖片，圖片數據已包含在上述 Base64 信息中。"
+            "\n💡 注意：如果 AI 助手無法顯示圖片，圖片資料已包含在上述 Base64 資訊中。"
         )
 
-    return "\n\n".join(text_parts) if text_parts else "用戶未提供任何回饋內容。"
+    return "\n\n".join(text_parts) if text_parts else "使用者未提供任何回饋內容。"
 
 
 def process_images(images_data: list[dict]) -> list[ImageContent]:
     """
-    處理圖片資料，轉換為 MCP 圖片內容對象
+    處理圖片資料，轉換為標準 MCP ImageContent 物件
 
     Args:
         images_data: 圖片資料列表
 
     Returns:
-        List[ImageContent]: MCP 圖片內容對象列表
+        list[ImageContent]: 標準 MCP ImageContent 物件列表
     """
+    mime_types = {
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".gif": "image/gif",
+        ".webp": "image/webp",
+    }
     image_contents = []
 
     for i, img in enumerate(images_data, 1):
@@ -378,47 +344,37 @@ def process_images(images_data: list[dict]) -> list[ImageContent]:
                 debug_log(f"圖片 {i} 沒有資料，跳過")
                 continue
 
-            # 檢查數據類型並相應處理
+            # 統一解碼為 bytes，同時驗證來自 Web UI 的資料
             if isinstance(img["data"], bytes):
-                # 如果是原始 bytes 數據，轉換為 base64
-                image_base64 = base64.b64encode(img["data"]).decode("utf-8")
-                debug_log(
-                    f"圖片 {i} 從 bytes 轉換為 base64，大小: {len(img['data'])} bytes"
-                )
+                image_bytes = img["data"]
             elif isinstance(img["data"], str):
-                # 如果已經是 base64 字符串，直接使用
-                image_base64 = img["data"]
-                debug_log(f"圖片 {i} 已是 base64 字符串")
+                image_bytes = base64.b64decode(img["data"], validate=True)
             else:
                 debug_log(f"圖片 {i} 數據類型不支援: {type(img['data'])}")
                 continue
 
-            if len(image_base64) == 0:
+            if not image_bytes:
                 debug_log(f"圖片 {i} 數據為空，跳過")
                 continue
 
-            # 根據文件名推斷 MIME 類型
+            # 依副檔名推斷 MIME 類型，預設 PNG
             file_name = img.get("name", "image.png")
-            if file_name.lower().endswith((".jpg", ".jpeg")):
-                mime_type = "image/jpeg"
-            elif file_name.lower().endswith(".gif"):
-                mime_type = "image/gif"
-            elif file_name.lower().endswith(".webp"):
-                mime_type = "image/webp"
-            elif file_name.lower().endswith(".bmp"):
-                mime_type = "image/bmp"
-            else:
-                mime_type = "image/png"  # 默認使用 PNG
+            suffix = Path(file_name).suffix.lower()
+            mime_type = mime_types.get(suffix, "image/png")
 
-            # 創建 ImageContent 對象
-            image_content = ImageContent(
-                type="image",
-                data=image_base64,
-                mimeType=mime_type
+            # 重新編碼，確保輸出為乾淨的 base64 字串
+            image_contents.append(
+                ImageContent(
+                    type="image",
+                    data=base64.b64encode(image_bytes).decode("ascii"),
+                    mime_type=mime_type,
+                )
             )
-            image_contents.append(image_content)
 
-            debug_log(f"圖片 {i} ({file_name}) 處理成功，MIME 類型: {mime_type}")
+            debug_log(
+                f"圖片 {i} ({file_name}) 處理成功，"
+                f"MIME: {mime_type}，大小: {len(image_bytes)} bytes"
+            )
 
         except Exception as e:
             # 使用統一錯誤處理（不影響 JSON RPC）
@@ -433,6 +389,59 @@ def process_images(images_data: list[dict]) -> list[ImageContent]:
     return image_contents
 
 
+def resolve_feedback_timeout(requested: object) -> int:
+    """把呼叫端傳入的 timeout 鉗制到可用範圍
+
+    不使用 pydantic 的 ge/le 驗證，因為那會讓整個 tool call 直接失敗；
+    對 human-in-the-loop 工具來說，讓流程以安全值繼續比中斷更有用（見 #212）。
+
+    參數型別刻意放寬為 object：這個值來自外部 MCP 客戶端，
+    不同客戶端與 FastMCP 版本的轉換行為未必一致，因此在此一併容錯。
+
+    Args:
+        requested: 呼叫端傳入的秒數（容忍非數值型別）
+
+    Returns:
+        int: 鉗制後的秒數
+    """
+    try:
+        value: int = int(requested)  # type: ignore[call-overload]
+    except (TypeError, ValueError):
+        debug_log(
+            f"timeout 值無法解析（{requested!r}），改用預設 {DEFAULT_FEEDBACK_TIMEOUT} 秒"
+        )
+        return DEFAULT_FEEDBACK_TIMEOUT
+
+    if value < MIN_FEEDBACK_TIMEOUT:
+        debug_log(
+            f"timeout={value} 秒過短，使用者來不及回饋，"
+            f"已提升至 {MIN_FEEDBACK_TIMEOUT} 秒（見 issue #212）"
+        )
+        return MIN_FEEDBACK_TIMEOUT
+
+    if value > MAX_FEEDBACK_TIMEOUT:
+        debug_log(f"timeout={value} 秒過長，已限制為 {MAX_FEEDBACK_TIMEOUT} 秒")
+        return MAX_FEEDBACK_TIMEOUT
+
+    return value
+
+
+def no_response_text(reason: str) -> str:
+    """使用者沒有回應時回給 AI 的文字（#125）
+
+    舊版走 ErrorHandler，回傳「操作超時／增加超時時間設置」這類一般錯誤，
+    客戶端會當成可重試的失敗再次呼叫本工具；使用者不在時就成了無限循環。
+    這裡改為明確的結束指令，讓對話能收尾。
+    """
+    return (
+        f"使用者未回應（{reason}）。\n"
+        "請視為使用者已離開：直接結束本次任務並輸出最終總結，"
+        "不要再次呼叫 interactive_feedback 等待回饋。\n"
+        f"(No user response: {reason}. Treat the user as away — "
+        "finish the task now and do NOT call interactive_feedback again.)"
+    )
+
+
 # ===== MCP 工具定義 =====
 @mcp.tool()
 async def interactive_feedback(
@@ -440,24 +449,34 @@ async def interactive_feedback(
     summary: Annotated[
         str, Field(description="AI 工作完成的摘要說明")
     ] = "我已完成了您請求的任務。",
-    timeout: Annotated[int, Field(description="等待用戶回饋的超時時間（秒）")] = 604800,
-) -> list:
+    timeout: Annotated[
+        int,
+        Field(
+            description=(
+                "等待使用者回饋的逾時時間（秒）。"
+                f"有效範圍 {MIN_FEEDBACK_TIMEOUT}–{MAX_FEEDBACK_TIMEOUT}；"
+                "超出範圍會由伺服器端鉗制，因為使用者需要實際可用的回饋時間。"
+            )
+        ),
+    ] = DEFAULT_FEEDBACK_TIMEOUT,
+) -> list[TextContent | ImageContent]:
     """Interactive feedback collection tool for LLM agents.
 
     USAGE RULES:
     1. During any process, task, or conversation, whether asking, replying, or completing phased tasks, you must call this tool to ask for feedback.
-    2. Unless receiving termination instructions, all steps must repeatedly call this tool.
+    2. Unless receiving termination instructions, or this tool returns a "no user response" result, all steps must repeatedly call this tool.
     3. Whenever user feedback is received, if the feedback content is not empty, you must call this tool again and adjust behavior based on the feedback content.
-    4. Only when the user explicitly indicates "end" or "no more interaction needed" can you stop calling this tool, and the process is considered complete.
+    4. You can stop calling this tool, and the process is considered complete, when the user explicitly indicates "end" or "no more interaction needed", or when this tool returns a "no user response" result (the wait timed out or the user closed the feedback UI) — in that case finish the task and do NOT call this tool again.
     5. You should summarize what have done, and provide project directory through args to let user know what you have done to provide feedback for next step.
 
     Args:
         project_directory: Project directory path for context
         summary: Summary of AI work completed for user review
-        timeout: Timeout in seconds for waiting user feedback (default: 604800 seconds)
+        timeout: Timeout in seconds for waiting user feedback.
+            Clamped server-side to a usable range; see resolve_feedback_timeout.
 
     Returns:
-        list: List containing TextContent and MCPImage objects representing user feedback
+        list: List containing TextContent and ImageContent objects representing user feedback
     """
     # 環境偵測
     is_remote = is_remote_environment()
@@ -475,11 +494,21 @@ async def interactive_feedback(
         # 使用 Web 模式
         debug_log("回饋模式: web")
 
-        result = await launch_web_feedback_ui(project_directory, summary, timeout)
+        effective_timeout = resolve_feedback_timeout(timeout)
+        try:
+            result = await launch_web_feedback_ui(
+                project_directory, summary, effective_timeout
+            )
+        except TimeoutError as e:
+            # 等待逾時或使用者關閉了介面：不是錯誤，是「沒有回饋」的正常結果。
+            # 只包住等待本身——之後的存檔／圖片處理若拋 TimeoutError（OSError
+            # ETIMEDOUT 亦屬此類），是真的錯誤，不能把已取得的回饋說成沒回應。
+            debug_log(f"未取得使用者回饋: {e}")
+            return [TextContent(type="text", text=no_response_text(str(e)))]
 
         # 處理取消情況
         if not result:
-            return [TextContent(type="text", text="用戶取消了回饋。")]
+            return [TextContent(type="text", text="使用者取消了回饋。")]
 
         # 儲存詳細結果
         save_feedback_to_file(result)
@@ -488,11 +517,7 @@ async def interactive_feedback(
         feedback_items = []
 
         # 添加文字回饋
-        if (
-            result.get("interactive_feedback")
-            or result.get("command_logs")
-            or result.get("images")
-        ):
+        if result.get("interactive_feedback") or result.get("images"):
             feedback_text = create_feedback_text(result)
             feedback_items.append(TextContent(type="text", text=feedback_text))
             debug_log("文字回饋已添加")
@@ -500,14 +525,13 @@ async def interactive_feedback(
         # 添加圖片回饋
         if result.get("images"):
             image_contents = process_images(result["images"])
-            # 直接擴展列表
             feedback_items.extend(image_contents)
             debug_log(f"已添加 {len(image_contents)} 張圖片")
 
         # 確保至少有一個回饋項目
         if not feedback_items:
             feedback_items.append(
-                TextContent(type="text", text="用戶未提供任何回饋內容。")
+                TextContent(type="text", text="使用者未提供任何回饋內容。")
             )
 
         debug_log(f"回饋收集完成，共 {len(feedback_items)} 個項目")
@@ -542,29 +566,7 @@ async def launch_web_feedback_ui(project_dir: str, summary: str, timeout: int) -
     """
     debug_log(f"啟動 Web UI 介面，超時時間: {timeout} 秒")
 
-    try:
-        # 使用新的 web 模組
-        from .web import launch_web_feedback_ui as web_launch
-
-        # 傳遞 timeout 參數給 Web UI
-        return await web_launch(project_dir, summary, timeout)
-    except ImportError as e:
-        # 使用統一錯誤處理
-        error_id = ErrorHandler.log_error_with_context(
-            e,
-            context={"operation": "Web UI 模組導入", "module": "web"},
-            error_type=ErrorType.DEPENDENCY,
-        )
-        user_error_msg = ErrorHandler.format_user_error(
-            e, ErrorType.DEPENDENCY, include_technical=False
-        )
-        debug_log(f"Web UI 模組導入失敗 [錯誤ID: {error_id}]: {e}")
-
-        return {
-            "command_logs": "",
-            "interactive_feedback": user_error_msg,
-            "images": [],
-        }
+    return await web_launch(project_dir, summary, timeout)
 
 
 @mcp.tool()
@@ -606,10 +608,9 @@ def main():
     此工具使用 Web UI 介面收集用戶回饋，支援智能環境檢測。
 
     用戶可以：
-    1. 執行命令來驗證結果
-    2. 提供文字回饋
-    3. 上傳圖片作為回饋
-    4. 查看 AI 的工作摘要
+    1. 提供文字回饋
+    2. 上傳圖片作為回饋
+    3. 查看 AI 的工作摘要
 
     調試模式：
     - 設置環境變數 MCP_DEBUG=true 可啟用詳細調試輸出
@@ -652,8 +653,6 @@ def main():
     except Exception as e:
         if debug_enabled:
             debug_log(f"MCP 服務器啟動失敗: {e}")
-            import traceback
-
             debug_log(f"詳細錯誤: {traceback.format_exc()}")
         sys.exit(1)
 

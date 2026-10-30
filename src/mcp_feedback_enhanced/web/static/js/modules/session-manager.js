@@ -17,6 +17,60 @@
         return window.MCPFeedback && window.MCPFeedback.Utils && window.MCPFeedback.Utils.DOM;
     }
 
+    // 翻譯；i18n 還沒載入或缺 key 時用繁中預設字串，params 代入 {name}
+    function t(key, fallback, params) {
+        let text = window.i18nManager ? window.i18nManager.t(key, fallback) : fallback;
+        Object.keys(params || {}).forEach(function(name) {
+            text = text.replace('{' + name + '}', params[name]);
+        });
+        return text;
+    }
+
+    /**
+     * 一則使用者訊息的複製內容（標題層級由 heading 決定），依介面語言輸出
+     */
+    function formatUserMessageLines(msg, index, heading) {
+        const lines = [heading + ' ' + t('sessionHistory.copyContent.message', '訊息 {index}', { index: index + 1 })];
+
+        // 時間格式與會話詳情視窗相同（YYYY/MM/DD HH:MM:SS，秒或毫秒皆可）；
+        // 沒有時間戳或小於 2001 年（可能是相對時間）時用目前時間
+        const timeStr = window.MCPFeedback.Utils.Time.formatTimestamp(
+            msg.timestamp && msg.timestamp >= 1000000000 ? msg.timestamp : Date.now()
+        );
+        lines.push(`**${t('sessionHistory.userMessages.timestamp', '時間戳記')}**: ${timeStr}`);
+
+        if (msg.submission_method) {
+            const methodText = msg.submission_method === 'auto' ?
+                t('sessionHistory.userMessages.auto', '自動提交') :
+                t('sessionHistory.userMessages.manual', '手動提交');
+            lines.push(`**${t('sessionHistory.userMessages.submissionMethod', '提交方式')}**: ${methodText}`);
+        }
+
+        const imageCountLabel = t('sessionHistory.userMessages.imageCount', '圖片數量');
+        if (msg.content !== undefined) {
+            // 完整記錄模式
+            lines.push(`**${t('sessionManagement.sessionDetails.content', '內容')}**: ${msg.content}`);
+            if (msg.images && msg.images.length > 0) {
+                lines.push(`**${imageCountLabel}**: ${msg.images.length}`);
+            }
+        } else if (msg.content_length !== undefined) {
+            // 基本統計模式
+            lines.push(`**${t('sessionHistory.userMessages.contentLength', '內容長度')}**: ` +
+                t('sessionManagement.sessionDetails.characters', '{count} 字元', { count: msg.content_length }));
+            lines.push(`**${imageCountLabel}**: ${msg.image_count || 0}`);
+            lines.push(`**${t('sessionHistory.copyContent.hasContent', '有內容')}**: ` +
+                (msg.has_content ? t('sessionHistory.copyContent.yes', '是') : t('sessionHistory.copyContent.no', '否')));
+        } else if (msg.privacy_note) {
+            // 隱私保護模式
+            lines.push(`**${t('sessionManagement.sessionDetails.content', '內容')}**: [${t('sessionManagement.sessionDetails.recordingDisabled', '內容記錄已停用（隱私設定）')}]`);
+        } else {
+            lines.push(`**${t('sessionHistory.copyContent.rawData', '原始資料')}**: ${JSON.stringify(msg, null, 2)}`);
+        }
+
+        lines.push('');
+        return lines;
+    }
+
     /**
      * 會話管理器建構函數（重構版）
      */
@@ -27,9 +81,6 @@
         this.dataManager = null;
         this.uiRenderer = null;
         this.detailsModal = null;
-
-        // UI 狀態
-        this.isLoading = false;
 
         // 設定管理器引用
         this.settingsManager = options.settingsManager || null;
@@ -350,17 +401,8 @@
      * 刷新會話數據
      */
     SessionManager.prototype.refreshSessionData = function() {
-        if (this.isLoading) return;
-
         console.log('📋 刷新會話數據');
-        this.isLoading = true;
-
-        const self = this;
-        // 這裡可以發送 WebSocket 請求獲取最新數據
-        setTimeout(function() {
-            self.isLoading = false;
-            console.log('📋 會話數據刷新完成');
-        }, 1000);
+        this.dataManager.loadFromServer();
     };
 
     /**
@@ -370,9 +412,9 @@
         const currentSession = this.dataManager.getCurrentSession();
 
         if (!currentSession) {
-            const message = window.i18nManager ? 
-                window.i18nManager.t('sessionHistory.noActiveSession', '目前沒有活躍的會話數據') : 
-                '目前沒有活躍的會話數據';
+            const message = window.i18nManager ?
+                window.i18nManager.t('sessionHistory.noActiveSession', '目前沒有活躍的會話資料') :
+                '目前沒有活躍的會話資料';
             this.showMessage(message, 'warning');
             return;
         }
@@ -393,8 +435,8 @@
         if (sessionData) {
             this.detailsModal.showSessionDetails(sessionData);
         } else {
-            const message = window.i18nManager ? 
-                window.i18nManager.t('sessionHistory.sessionNotFound', '找不到會話資料') : 
+            const message = window.i18nManager ?
+                window.i18nManager.t('sessionHistory.sessionNotFound', '找不到會話資料') :
                 '找不到會話資料';
             this.showMessage(message, 'error');
         }
@@ -516,39 +558,20 @@
     };
 
     /**
-     * 獲取專案目錄
+     * 獲取專案目錄：讀頂部路徑的 data-full-path（伺服器渲染、會話更新時同步），不解析介面文字；
+     * 取不到回傳 null，由顯示端套用依介面語言的預設文字
      */
     SessionManager.prototype.getProjectDirectory = function() {
-        const projectElement = document.querySelector('.session-project');
-        if (projectElement) {
-            return projectElement.textContent.replace('專案: ', '');
-        }
-
-        // 從頂部狀態列獲取
-        const topProjectInfo = document.querySelector('.project-info');
-        if (topProjectInfo) {
-            return topProjectInfo.textContent.replace('專案目錄: ', '');
-        }
-
-        return '未知';
+        const pathElement = document.getElementById('projectPathDisplay');
+        return (pathElement && pathElement.getAttribute('data-full-path')) || null;
     };
 
     /**
-     * 獲取 AI 摘要
+     * 獲取 AI 摘要：讀摘要內容區（不帶介面標籤）；取不到回傳 null，由顯示端套用依介面語言的預設文字
      */
     SessionManager.prototype.getAISummary = function() {
-        const summaryElement = document.querySelector('.session-summary');
-        if (summaryElement && summaryElement.textContent !== 'AI 摘要: 載入中...') {
-            return summaryElement.textContent.replace('AI 摘要: ', '');
-        }
-
-        // 嘗試從主要內容區域獲取
         const mainSummary = document.querySelector('#combinedSummaryContent');
-        if (mainSummary && mainSummary.textContent.trim()) {
-            return mainSummary.textContent.trim();
-        }
-
-        return '暫無摘要';
+        return (mainSummary && mainSummary.textContent.trim()) || null;
     };
 
 
@@ -624,7 +647,7 @@
                 // 顯示成功訊息
                 if (window.MCPFeedback && window.MCPFeedback.Utils && window.MCPFeedback.Utils.showMessage) {
                     const message = window.i18nManager ?
-                        window.i18nManager.t('sessionHistory.management.exportSuccess') :
+                        window.i18nManager.t('sessionHistory.management.exportSingleSuccess') :
                         '會話已匯出';
                     window.MCPFeedback.Utils.showMessage(message + ': ' + filename, 'success');
                 }
@@ -691,7 +714,7 @@
         const i18n = window.i18nManager;
         const confirmMessage = i18n ?
             i18n.t('sessionHistory.userMessages.confirmClearAll') :
-            '確定要清空所有會話的用戶訊息記錄嗎？此操作無法復原。';
+            '確定要清空所有會話的使用者訊息記錄嗎？此操作無法復原。';
 
         if (!confirm(confirmMessage)) {
             return;
@@ -702,7 +725,7 @@
             if (success) {
                 const successMessage = i18n ?
                     i18n.t('sessionHistory.userMessages.clearSuccess') :
-                    '用戶訊息記錄已清空';
+                    '使用者訊息記錄已清空';
                 this.showMessage(successMessage, 'success');
             } else {
                 const errorMessage = window.i18nManager ?
@@ -759,7 +782,7 @@
             // 如果找不到實例，顯示錯誤訊息
             console.warn('找不到 SessionManager 實例');
             if (window.MCPFeedback && window.MCPFeedback.Utils && window.MCPFeedback.Utils.showMessage) {
-                window.MCPFeedback.Utils.showMessage('會話管理器未初始化', 'error');
+                window.MCPFeedback.Utils.showMessage(t('sessionHistory.sessionManagerNotInit', '會話管理器未初始化'), 'error');
             }
         }
     };
@@ -774,16 +797,16 @@
             const currentSession = this.dataManager.getCurrentSession();
             if (!currentSession) {
                 const message = window.i18nManager ?
-                    window.i18nManager.t('sessionHistory.currentSession.noData', '沒有當前會話數據') :
-                    '沒有當前會話數據';
+                    window.i18nManager.t('sessionHistory.currentSession.noData', '沒有目前會話資料') :
+                    '沒有目前會話資料';
                 this.showMessage(message, 'error');
                 return;
             }
 
             const content = this.formatCurrentSessionContent(currentSession);
             const successMessage = window.i18nManager ?
-                window.i18nManager.t('sessionHistory.currentSession.copySuccess', '當前會話內容已複製到剪貼板') :
-                '當前會話內容已複製到剪貼板';
+                window.i18nManager.t('sessionHistory.currentSession.copySuccess', '目前會話內容已複製到剪貼簿') :
+                '目前會話內容已複製到剪貼簿';
             this.copyToClipboard(content, successMessage);
         } catch (error) {
             console.error('复制当前会话内容失败:', error);
@@ -805,8 +828,8 @@
             if (!this.dataManager) {
                 console.log('📝 dataManager 不存在，尝试其他方式获取数据');
                 const message = window.i18nManager ?
-                    window.i18nManager.t('sessionHistory.currentSession.dataManagerNotInit', '數據管理器未初始化') :
-                    '數據管理器未初始化';
+                    window.i18nManager.t('sessionHistory.currentSession.dataManagerNotInit', '資料管理器未初始化') :
+                    '資料管理器未初始化';
                 this.showMessage(message, 'error');
                 return;
             }
@@ -817,8 +840,8 @@
             if (!currentSession) {
                 console.log('📝 没有当前会话数据');
                 const message = window.i18nManager ?
-                    window.i18nManager.t('sessionHistory.currentSession.noData', '當前會話沒有數據') :
-                    '當前會話沒有數據';
+                    window.i18nManager.t('sessionHistory.currentSession.noData', '目前會話沒有資料') :
+                    '目前會話沒有資料';
                 this.showMessage(message, 'warning');
                 return;
             }
@@ -829,8 +852,8 @@
             if (!currentSession.user_messages || currentSession.user_messages.length === 0) {
                 console.log('📝 没有用户消息记录');
                 const message = window.i18nManager ?
-                    window.i18nManager.t('sessionHistory.currentSession.noUserMessages', '當前會話沒有用戶消息記錄') :
-                    '當前會話沒有用戶消息記錄';
+                    window.i18nManager.t('sessionHistory.currentSession.noUserMessages', '目前會話沒有使用者訊息記錄') :
+                    '目前會話沒有使用者訊息記錄';
                 this.showMessage(message, 'warning');
                 return;
             }
@@ -844,8 +867,8 @@
             console.log('📝 格式化后的内容预览:', content.substring(0, 200));
 
             const successMessage = window.i18nManager ?
-                window.i18nManager.t('sessionHistory.currentSession.userContentCopySuccess', '當前用戶內容已複製到剪貼板') :
-                '當前用戶內容已複製到剪貼板';
+                window.i18nManager.t('sessionHistory.currentSession.userContentCopySuccess', '目前使用者內容已複製到剪貼簿') :
+                '目前使用者內容已複製到剪貼簿';
             this.copyToClipboard(content, successMessage);
         } catch (error) {
             console.error('📝 复制当前用户内容失败:', error);
@@ -858,35 +881,24 @@
     };
 
     /**
-     * 格式化当前会话内容
+     * 格式化当前会话内容（依介面語言）
      */
     SessionManager.prototype.formatCurrentSessionContent = function(sessionData) {
+        const Utils = window.MCPFeedback.Utils;
         const lines = [];
-        lines.push('# MCP Feedback Enhanced - 当前会话内容');
+        lines.push('# ' + t('sessionHistory.copyContent.sessionTitle', 'MCP Feedback Enhanced - 目前會話內容'));
         lines.push('');
-        lines.push(`**会话ID**: ${sessionData.session_id || 'N/A'}`);
-        lines.push(`**项目目录**: ${sessionData.project_directory || 'N/A'}`);
-        lines.push(`**摘要**: ${sessionData.summary || 'N/A'}`);
-        lines.push(`**状态**: ${sessionData.status || 'N/A'}`);
-        lines.push(`**创建时间**: ${sessionData.created_at || 'N/A'}`);
-        lines.push(`**更新时间**: ${sessionData.updated_at || 'N/A'}`);
+        lines.push(`**${t('sessionManagement.sessionId', '會話 ID')}**: ${sessionData.session_id || 'N/A'}`);
+        lines.push(`**${t('sessionManagement.sessionDetails.projectDirectory', '專案目錄')}**: ${sessionData.project_directory || 'N/A'}`);
+        lines.push(`**${t('sessionManagement.sessionDetails.summary', '摘要')}**: ${sessionData.summary || 'N/A'}`);
+        lines.push(`**${t('sessionManagement.status', '狀態')}**: ${sessionData.status ? Utils.Status.getStatusText(sessionData.status) : 'N/A'}`);
+        lines.push(`**${t('sessionManagement.createdTime', '建立時間')}**: ${sessionData.created_at ? Utils.Time.formatTimestamp(sessionData.created_at) : 'N/A'}`);
         lines.push('');
 
         if (sessionData.user_messages && sessionData.user_messages.length > 0) {
-            lines.push('## 用户消息');
-            sessionData.user_messages.forEach((msg, index) => {
-                lines.push(`### 消息 ${index + 1}`);
-                lines.push(msg);
-                lines.push('');
-            });
-        }
-
-        if (sessionData.ai_responses && sessionData.ai_responses.length > 0) {
-            lines.push('## AI 响应');
-            sessionData.ai_responses.forEach((response, index) => {
-                lines.push(`### 响应 ${index + 1}`);
-                lines.push(response);
-                lines.push('');
+            lines.push('## ' + t('sessionHistory.userMessages.title', '使用者訊息記錄'));
+            sessionData.user_messages.forEach(function(msg, index) {
+                lines.push.apply(lines, formatUserMessageLines(msg, index, '###'));
             });
         }
 
@@ -894,79 +906,15 @@
     };
 
     /**
-     * 格式化当前用户内容
+     * 格式化当前用户内容（依介面語言）
      */
     SessionManager.prototype.formatCurrentUserContent = function(userMessages) {
         const lines = [];
-        lines.push('# MCP Feedback Enhanced - 用户发送内容');
+        lines.push('# ' + t('sessionHistory.copyContent.userTitle', 'MCP Feedback Enhanced - 使用者傳送內容'));
         lines.push('');
-
-        userMessages.forEach((msg, index) => {
-            lines.push(`## 消息 ${index + 1}`);
-
-            // 调试：输出完整的消息对象
-            console.log(`📝 消息 ${index + 1} 完整对象:`, msg);
-            console.log(`📝 消息 ${index + 1} 所有属性:`, Object.keys(msg));
-
-            // 添加时间戳信息 - 简化版本，直接使用当前时间
-            let timeStr = '未知时间';
-
-            // 检查是否有时间戳字段
-            if (msg.timestamp) {
-                // 如果时间戳看起来不正常（太小），直接使用当前时间
-                if (msg.timestamp < 1000000000) { // 小于2001年的时间戳，可能是相对时间
-                    timeStr = new Date().toLocaleString('zh-CN');
-                    console.log('📝 时间戳异常，使用当前时间:', msg.timestamp);
-                } else {
-                    // 正常处理时间戳
-                    let timestamp = msg.timestamp;
-                    if (timestamp > 1e12) {
-                        // 毫秒时间戳
-                        timeStr = new Date(timestamp).toLocaleString('zh-CN');
-                    } else {
-                        // 秒时间戳
-                        timeStr = new Date(timestamp * 1000).toLocaleString('zh-CN');
-                    }
-                }
-            } else {
-                // 没有时间戳，使用当前时间
-                timeStr = new Date().toLocaleString('zh-CN');
-                console.log('📝 没有时间戳字段，使用当前时间');
-            }
-
-            lines.push(`**时间**: ${timeStr}`);
-
-            // 添加提交方式
-            if (msg.submission_method) {
-                const methodText = msg.submission_method === 'auto' ? '自动提交' : '手动提交';
-                lines.push(`**提交方式**: ${methodText}`);
-            }
-
-            // 处理消息内容
-            if (msg.content !== undefined) {
-                // 完整记录模式 - 显示实际内容
-                lines.push(`**内容**: ${msg.content}`);
-
-                // 如果有图片，显示图片数量
-                if (msg.images && msg.images.length > 0) {
-                    lines.push(`**图片数量**: ${msg.images.length}`);
-                }
-            } else if (msg.content_length !== undefined) {
-                // 基本统计模式 - 显示统计信息
-                lines.push(`**内容长度**: ${msg.content_length} 字符`);
-                lines.push(`**图片数量**: ${msg.image_count || 0}`);
-                lines.push(`**有内容**: ${msg.has_content ? '是' : '否'}`);
-            } else if (msg.privacy_note) {
-                // 隐私保护模式
-                lines.push(`**内容**: [内容记录已停用 - 隐私设置]`);
-            } else {
-                // 兜底情况 - 尝试显示对象的JSON格式
-                lines.push(`**原始数据**: ${JSON.stringify(msg, null, 2)}`);
-            }
-
-            lines.push('');
+        userMessages.forEach(function(msg, index) {
+            lines.push.apply(lines, formatUserMessageLines(msg, index, '##'));
         });
-
         return lines.join('\n');
     };
 

@@ -15,6 +15,24 @@
     const TimeUtils = window.MCPFeedback.Utils.Time;
     const StatusUtils = window.MCPFeedback.Utils.Status;
 
+    // /api/all-sessions 回傳毫秒，前端與 WebSocket 狀態用秒；歷史記錄一律存成秒
+    const HISTORY_TIME_FIELDS = ['created_at', 'completed_at', 'saved_at', 'last_activity', 'last_user_interaction'];
+
+    function normalizeHistoryTimes(session) {
+        HISTORY_TIME_FIELDS.forEach(function(field) {
+            if (session[field]) {
+                session[field] = TimeUtils.normalizeTimestamp(session[field]);
+            }
+        });
+        return session;
+    }
+
+    // 匯出檔名用本地日期 YYYY-MM-DD；toISOString 是 UTC，台灣 00:00–08:00 會少一天
+    function localDateStamp() {
+        const now = new Date();
+        return now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0') + '-' + String(now.getDate()).padStart(2, '0');
+    }
+
     /**
      * 會話數據管理器
      */
@@ -147,12 +165,14 @@
         this.lastStatusUpdate = statusInfo;
 
         if (statusInfo.session_id || statusInfo.created_at) {
+            // status_info 來自伺服器 get_status_info，一定帶 project_directory 與 summary；
+            // 摘要是空字串時保持空值，由顯示端套用依介面語言的「無摘要」
             const sessionData = {
                 session_id: statusInfo.session_id || (this.currentSession && this.currentSession.session_id),
                 status: statusInfo.status,
                 created_at: statusInfo.created_at,
-                project_directory: statusInfo.project_directory || this.getProjectDirectory(),
-                summary: statusInfo.summary || this.getAISummary()
+                project_directory: statusInfo.project_directory,
+                summary: statusInfo.summary
             };
 
             // 檢查會話是否完成
@@ -219,6 +239,7 @@
         }
 
         // 新增儲存時間戳記
+        normalizeHistoryTimes(sessionData);
         sessionData.saved_at = TimeUtils.getCurrentTimestamp();
 
         // 確保 user_messages 陣列存在（向後相容）
@@ -515,19 +536,19 @@
         });
         this.sessionStats.todayCount = todaySessions.length;
 
-        // 計算今日平均持續時間
-        const todayCompletedSessions = todaySessions.filter(function(s) {
+        // 計算今日平均持續時間：與歷史卡片的「持續時間」同一個定義（TimeUtils.calculateSessionDuration）；
+        // 伺服器回傳的會話沒有 duration 欄位，只看 duration 會一直是 0
+        const todayDurations = todaySessions.map(function(s) {
+            return TimeUtils.calculateSessionDuration(s);
+        }).filter(function(d) {
             // 過濾有效的持續時間：大於 0 且小於 24 小時（86400 秒）
-            return s.duration && s.duration > 0 && s.duration < 86400;
+            return d > 0 && d < 86400;
         });
 
-        if (todayCompletedSessions.length > 0) {
-            const totalDuration = todayCompletedSessions.reduce(function(sum, s) {
-                // 確保持續時間是合理的數值
-                const duration = Math.min(s.duration, 86400); // 最大 24 小時
-                return sum + duration;
-            }, 0);
-            this.sessionStats.averageDuration = Math.round(totalDuration / todayCompletedSessions.length);
+        if (todayDurations.length > 0) {
+            const totalDuration = todayDurations.reduce(function(sum, d) { return sum + d; }, 0);
+            // 不先四捨五入：顯示交給 formatDuration 無條件捨去，只有一個會話時與歷史卡片的持續時間一致
+            this.sessionStats.averageDuration = totalDuration / todayDurations.length;
         } else {
             this.sessionStats.averageDuration = 0;
         }
@@ -571,168 +592,85 @@
     };
 
     /**
-     * 獲取專案目錄（輔助方法）
-     */
-    SessionDataManager.prototype.getProjectDirectory = function() {
-        // 嘗試從多個來源獲取專案目錄
-        const sources = [
-            () => document.querySelector('.session-project')?.textContent?.replace('專案: ', ''),
-            () => document.querySelector('.project-info')?.textContent?.replace('專案目錄: ', ''),
-            () => this.currentSession?.project_directory
-        ];
-
-        for (const source of sources) {
-            try {
-                const result = source();
-                if (result && result !== '未知') {
-                    return result;
-                }
-            } catch (error) {
-                // 忽略錯誤，繼續嘗試下一個來源
-            }
-        }
-
-        return '未知';
-    };
-
-    /**
-     * 獲取 AI 摘要（輔助方法）
-     */
-    SessionDataManager.prototype.getAISummary = function() {
-        // 嘗試從多個來源獲取 AI 摘要
-        const sources = [
-            () => {
-                const element = document.querySelector('.session-summary');
-                const text = element?.textContent;
-                return text && text !== 'AI 摘要: 載入中...' ? text.replace('AI 摘要: ', '') : null;
-            },
-            () => {
-                const element = document.querySelector('#combinedSummaryContent');
-                return element?.textContent?.trim();
-            },
-            () => this.currentSession?.summary
-        ];
-
-        for (const source of sources) {
-            try {
-                const result = source();
-                if (result && result !== '暫無摘要') {
-                    return result;
-                }
-            } catch (error) {
-                // 忽略錯誤，繼續嘗試下一個來源
-            }
-        }
-
-        return '暫無摘要';
-    };
-
-    /**
-     * 從伺服器載入會話歷史（包含實時狀態）
+     * 從伺服器載入會話歷史：合併已存檔的歷史與目前行程的實時會話
+     *
+     * /api/all-sessions 只有目前行程記憶體裡的會話，重開伺服器後就沒有舊會話；
+     * 只用它蓋掉歷史，下一次存檔就會把檔案裡的舊會話洗掉（#177）。
      */
     SessionDataManager.prototype.loadFromServer = function() {
         const self = this;
-
-        // 首先嘗試獲取實時會話狀態
         const lang = window.i18nManager ? window.i18nManager.getCurrentLanguage() : 'zh-TW';
-        fetch('/api/all-sessions?lang=' + lang)
-            .then(function(response) {
-                if (response.ok) {
+
+        function fetchSessions(url) {
+            return fetch(url + '?lang=' + lang)
+                .then(function(response) {
+                    if (!response.ok) {
+                        throw new Error('伺服器回應錯誤: ' + response.status);
+                    }
                     return response.json();
-                } else {
-                    throw new Error('獲取實時會話狀態失敗: ' + response.status);
-                }
-            })
-            .then(function(data) {
-                if (data && Array.isArray(data.sessions)) {
-                    // 使用實時會話狀態
-                    self.sessionHistory = data.sessions;
-                    console.log('📊 從伺服器載入', self.sessionHistory.length, '個實時會話狀態');
-
-                    // 載入完成後進行清理和統計更新
-                    self.cleanupExpiredSessions();
-                    self.updateStats();
-
-                    // 觸發歷史記錄變更回調
-                    if (self.onHistoryChange) {
-                        self.onHistoryChange(self.sessionHistory);
+                })
+                .then(function(data) {
+                    if (!data || !Array.isArray(data.sessions)) {
+                        throw new Error('回應格式錯誤');
                     }
+                    return data.sessions;
+                })
+                .catch(function(error) {
+                    console.warn('📊 載入會話失敗:', url, error);
+                    return null;
+                });
+        }
 
-                    // 觸發資料變更回調
-                    if (self.onDataChanged) {
-                        self.onDataChanged();
-                    }
-                } else {
-                    console.warn('📊 實時會話狀態回應格式錯誤，回退到歷史文件');
-                    self.loadFromHistoryFile();
-                }
-            })
-            .catch(function(error) {
-                console.warn('📊 獲取實時會話狀態失敗，回退到歷史文件:', error);
-                self.loadFromHistoryFile();
+        Promise.all([
+            fetchSessions('/api/load-session-history'),
+            fetchSessions('/api/all-sessions')
+        ]).then(function(results) {
+            const stored = results[0];
+            const live = results[1];
+
+            // 依序疊上存檔、頁面記憶體裡的歷史、伺服器實時資料：同一個 session_id 以伺服器為準，
+            // 前面才有的欄位（completed_at、saved_at 等）保留
+            const byId = new Map();
+            (stored || []).concat(self.sessionHistory, live || []).forEach(function(s) {
+                byId.set(s.session_id, Object.assign({}, byId.get(s.session_id), s));
             });
-    };
-
-    /**
-     * 從歷史文件載入會話數據（備用方案）
-     */
-    SessionDataManager.prototype.loadFromHistoryFile = function() {
-        const self = this;
-
-        const lang = window.i18nManager ? window.i18nManager.getCurrentLanguage() : 'zh-TW';
-        fetch('/api/load-session-history?lang=' + lang)
-            .then(function(response) {
-                if (response.ok) {
-                    return response.json();
-                } else {
-                    throw new Error('伺服器回應錯誤: ' + response.status);
-                }
-            })
-            .then(function(data) {
-                if (data && Array.isArray(data.sessions)) {
-                    self.sessionHistory = data.sessions;
-                    console.log('📊 從歷史文件載入', self.sessionHistory.length, '個會話');
-
-                    // 載入完成後進行清理和統計更新
-                    self.cleanupExpiredSessions();
-                    self.updateStats();
-
-                    // 觸發歷史記錄變更回調
-                    if (self.onHistoryChange) {
-                        self.onHistoryChange(self.sessionHistory);
+            // 實時清單讀得到時，不在裡面的未結束會話屬於已結束的伺服器行程，不會再有回饋，標成已關閉
+            if (live) {
+                const liveIds = new Set(live.map(function(s) { return s.session_id; }));
+                byId.forEach(function(s) {
+                    if (!liveIds.has(s.session_id) && !StatusUtils.isCompletedStatus(s.status)) {
+                        s.status = 'closed';
                     }
+                });
+            }
+            self.sessionHistory = Array.from(byId.values())
+                .map(normalizeHistoryTimes)
+                .sort(function(a, b) { return (b.created_at || 0) - (a.created_at || 0); });
+            console.log('📊 載入', self.sessionHistory.length, '個會話（存檔', stored ? stored.length : 0, '、實時', live ? live.length : 0, '）');
 
-                    // 觸發資料變更回調
-                    if (self.onDataChanged) {
-                        self.onDataChanged();
-                    }
-                } else {
-                    console.warn('📊 歷史文件回應格式錯誤:', data);
-                    self.sessionHistory = [];
-                    self.updateStats();
+            // 當前會話卡片以伺服器資料為準：重新載入、🔄、送出回饋、新會話進來都會走到這裡
+            const serverCurrent = (live || []).find(function(s) { return s.is_current; });
+            if (serverCurrent) {
+                const sameSession = self.currentSession && self.currentSession.session_id === serverCurrent.session_id;
+                self.currentSession = self.normalizeSessionData(
+                    sameSession ? self.mergeSessionData(self.currentSession, serverCurrent) : serverCurrent
+                );
+            }
 
-                    if (self.onHistoryChange) {
-                        self.onHistoryChange(self.sessionHistory);
-                    }
+            // 套用保存期限後存回去；存檔讀取失敗時不寫，以免用不完整的清單蓋掉檔案
+            const cleanedCount = self.cleanupExpiredSessions();
+            if (stored && !cleanedCount) {
+                self.saveToServer();
+            }
+            self.updateStats();
 
-                    if (self.onDataChanged) {
-                        self.onDataChanged();
-                    }
-                }
-            })
-            .catch(function(error) {
-                console.warn('📊 從歷史文件載入失敗:', error);
-                self.sessionHistory = [];
-                self.updateStats();
-
-                if (self.onHistoryChange) {
-                    self.onHistoryChange(self.sessionHistory);
-                }
-
-                if (self.onDataChanged) {
-                    self.onDataChanged();
-                }
-            });
+            if (self.onHistoryChange) {
+                self.onHistoryChange(self.sessionHistory);
+            }
+            if (self.onDataChanged) {
+                self.onDataChanged();
+            }
+        });
     };
 
     /**
@@ -876,21 +814,13 @@
 
 
     /**
-     * 清理過期的會話
+     * 清理過期的會話，回傳清掉的數量
      */
     SessionDataManager.prototype.cleanupExpiredSessions = function() {
-        if (!this.settingsManager) {
-            return;
-        }
-
-        const retentionHours = this.settingsManager.get('sessionHistoryRetentionHours', 72);
-        const retentionMs = retentionHours * 60 * 60 * 1000;
-        const now = TimeUtils.getCurrentTimestamp();
-
+        const self = this;
         const originalCount = this.sessionHistory.length;
         this.sessionHistory = this.sessionHistory.filter(function(session) {
-            const sessionAge = now - (session.saved_at || session.completed_at || session.created_at || 0);
-            return sessionAge < retentionMs;
+            return !self.isSessionExpired(session);
         });
 
         const cleanedCount = originalCount - this.sessionHistory.length;
@@ -898,22 +828,21 @@
             console.log('📊 清理了', cleanedCount, '個過期會話');
             this.saveToServer();
         }
+        return cleanedCount;
     };
 
     /**
-     * 檢查會話是否過期
+     * 檢查會話是否過期（時間一律以秒比較）
      */
     SessionDataManager.prototype.isSessionExpired = function(session) {
         if (!this.settingsManager) {
             return false;
         }
 
-        const retentionHours = this.settingsManager.get('sessionHistoryRetentionHours', 72);
-        const retentionMs = retentionHours * 60 * 60 * 1000;
-        const now = TimeUtils.getCurrentTimestamp();
-        const sessionTime = session.saved_at || session.completed_at || session.created_at || 0;
+        const retentionSeconds = this.settingsManager.get('sessionHistoryRetentionHours', 72) * 60 * 60;
+        const sessionTime = TimeUtils.normalizeTimestamp(session.saved_at || session.completed_at || session.created_at) || 0;
 
-        return (now - sessionTime) > retentionMs;
+        return (TimeUtils.getCurrentTimestamp() - sessionTime) > retentionSeconds;
     };
 
     /**
@@ -946,7 +875,7 @@
             })
         };
 
-        const filename = 'session-history-' + new Date().toISOString().split('T')[0] + '.json';
+        const filename = 'session-history-' + localDateStamp() + '.json';
         this.downloadJSON(exportData, filename);
 
         console.log('📊 匯出了', this.sessionHistory.length, '個會話');
@@ -989,7 +918,7 @@
         };
 
         const shortId = sessionId.substring(0, 8);
-        const filename = 'session-' + shortId + '-' + new Date().toISOString().split('T')[0] + '.json';
+        const filename = 'session-' + shortId + '-' + localDateStamp() + '.json';
         this.downloadJSON(exportData, filename);
 
         console.log('📊 匯出會話:', sessionId);

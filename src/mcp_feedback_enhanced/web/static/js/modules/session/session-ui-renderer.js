@@ -24,6 +24,11 @@
     // 調試模式標誌 - 生產環境應設為 false
     const DEBUG_MODE = false;
 
+    // 卡片上的前綴與單位是 JS 組好的字串，語言換了就要重繪
+    function currentLanguage() {
+        return window.i18nManager ? window.i18nManager.getCurrentLanguage() : '';
+    }
+
     /**
      * 會話 UI 渲染器
      */
@@ -54,8 +59,9 @@
         // 快取上次渲染的數據，避免不必要的重渲染
         this.lastRenderedData = {
             stats: null,
-            historyLength: 0,
-            currentSessionId: null
+            historyKey: null,
+            currentSessionId: null,
+            currentSessionLanguage: null
         };
 
         this.initializeElements();
@@ -111,8 +117,8 @@
 
                         if (fullPath) {
                             const successMessage = window.i18nManager ?
-                                window.i18nManager.t('app.pathCopied', '專案路徑已複製到剪貼板') :
-                                '專案路徑已複製到剪貼板';
+                                window.i18nManager.t('app.pathCopied', '專案路徑已複製到剪貼簿') :
+                                '專案路徑已複製到剪貼簿';
                             const errorMessage = window.i18nManager ?
                                 window.i18nManager.t('app.pathCopyFailed', '複製路徑失敗') :
                                 '複製路徑失敗';
@@ -145,6 +151,7 @@
 
         // 檢查數據是否有變化
         if (!isNewSession && self.lastRenderedData.currentSessionId === sessionData.session_id &&
+            self.lastRenderedData.currentSessionLanguage === currentLanguage() &&
             self.currentSessionData &&
             self.currentSessionData.status === sessionData.status &&
             self.currentSessionData.summary === sessionData.summary) {
@@ -175,6 +182,7 @@
 
         // 更新快取
         this.lastRenderedData.currentSessionId = sessionData.session_id;
+        this.lastRenderedData.currentSessionLanguage = currentLanguage();
         this.currentSessionData = sessionData;
 
         // 如果是新會話，重置活躍時間定時器
@@ -200,6 +208,9 @@
 
         // 更新會話狀態列
         this.updateSessionStatusBar(sessionData);
+
+        // 詳細統計面板的「狀態」跟當前會話；換語言時卡片會重繪，這裡跟著換
+        DOMUtils.safeSetTextContent(DOMUtils.safeQuerySelector('#statsSessionStatus'), StatusUtils.getSessionStatusText(sessionData.status));
     };
 
     /**
@@ -290,8 +301,8 @@
 
                     if (fullPath) {
                         const successMessage = window.i18nManager ?
-                            window.i18nManager.t('app.pathCopied', '專案路徑已複製到剪貼板') :
-                            '專案路徑已複製到剪貼板';
+                            window.i18nManager.t('app.pathCopied', '專案路徑已複製到剪貼簿') :
+                            '專案路徑已複製到剪貼簿';
                         const errorMessage = window.i18nManager ?
                             window.i18nManager.t('app.pathCopyFailed', '複製路徑失敗') :
                             '複製路徑失敗';
@@ -371,8 +382,8 @@
                     const fullId = this.getAttribute('data-full-id');
                     if (fullId) {
                         const successMessage = window.i18nManager ?
-                            window.i18nManager.t('app.sessionIdCopied', '會話ID已複製到剪貼板') :
-                            '會話ID已複製到剪貼板';
+                            window.i18nManager.t('app.sessionIdCopied', '會話ID已複製到剪貼簿') :
+                            '會話ID已複製到剪貼簿';
                         const errorMessage = window.i18nManager ?
                             window.i18nManager.t('app.sessionIdCopyFailed', '複製會話ID失敗') :
                             '複製會話ID失敗';
@@ -387,6 +398,10 @@
         this.updateActiveTime();
     };
 
+    function historyKeyOf(sessionHistory) {
+        return currentLanguage() + '|' + sessionHistory.map(function(s) { return s.session_id + ':' + s.status; }).join('|');
+    }
+
     /**
      * 渲染會話歷史列表（帶防抖機制）
      */
@@ -395,9 +410,9 @@
 
         const self = this;
 
-        // 檢查數據是否有變化（簡單比較長度）
-        if (self.lastRenderedData.historyLength === sessionHistory.length) {
-            // 長度沒有變化，跳過渲染（可以進一步優化為深度比較）
+        // 語言、會話 ID 與狀態都沒變才跳過；只比長度會讓「已提交 → 已完成」這類狀態變化不重繪
+        const historyKey = historyKeyOf(sessionHistory);
+        if (self.lastRenderedData.historyKey === historyKey) {
             return;
         }
 
@@ -419,7 +434,10 @@
         if (DEBUG_MODE) console.log('🎨 渲染會話歷史:', sessionHistory.length, '個會話');
 
         // 更新快取
-        this.lastRenderedData.historyLength = sessionHistory.length;
+        this.lastRenderedData.historyKey = historyKeyOf(sessionHistory);
+
+        // 詳細統計面板的「會話數」= 會話歷史清單的筆數（含當前會話）
+        DOMUtils.safeSetTextContent(DOMUtils.safeQuerySelector('#statsSessionCount'), String(sessionHistory.length));
 
         // 清空現有內容
         DOMUtils.clearElement(this.historyList);
@@ -558,10 +576,9 @@
         timeContainer.appendChild(timeValue);
         info.appendChild(timeContainer);
 
-        // 歷史會話顯示持續時間
-        if (isHistory) {
-            const duration = this.calculateDisplayDuration(sessionData);
-            
+        // 歷史會話有開始與結束時間才顯示持續時間
+        const duration = isHistory ? this.calculateDisplayDuration(sessionData) : null;
+        if (duration) {
             // 持續時間容器
             const durationContainer = DOMUtils.createElement('div', {
                 className: 'session-duration'
@@ -589,18 +606,11 @@
     };
 
     /**
-     * 計算顯示用的持續時間
+     * 計算顯示用的持續時間（定義見 TimeUtils.calculateSessionDuration）；算不出來回傳 null 不顯示
      */
     SessionUIRenderer.prototype.calculateDisplayDuration = function(sessionData) {
-        if (sessionData.duration && sessionData.duration > 0) {
-            return TimeUtils.formatDuration(sessionData.duration);
-        } else if (sessionData.created_at && sessionData.completed_at) {
-            const duration = sessionData.completed_at - sessionData.created_at;
-            return TimeUtils.formatDuration(duration);
-        } else if (sessionData.created_at) {
-            return TimeUtils.estimateSessionDuration(sessionData);
-        }
-        return window.i18nManager ? window.i18nManager.t('sessionManagement.sessionDetails.unknown') : '未知';
+        const seconds = TimeUtils.calculateSessionDuration(sessionData);
+        return seconds === null ? null : TimeUtils.formatDuration(seconds);
     };
 
     /**
@@ -660,11 +670,11 @@
 
         const self = this;
 
-        // 檢查數據是否有變化
+        // 數據與語言都沒變才跳過；平均時長的單位是 JS 組好的字串，換語言要重繪
         if (self.lastRenderedData.stats &&
             self.lastRenderedData.stats.todayCount === stats.todayCount &&
-            self.lastRenderedData.stats.averageDuration === stats.averageDuration) {
-            // 數據沒有變化，跳過渲染
+            self.lastRenderedData.stats.averageDuration === stats.averageDuration &&
+            self.lastRenderedData.stats.language === currentLanguage()) {
             return;
         }
 
@@ -688,7 +698,8 @@
         // 更新快取
         this.lastRenderedData.stats = {
             todayCount: stats.todayCount,
-            averageDuration: stats.averageDuration
+            averageDuration: stats.averageDuration,
+            language: currentLanguage()
         };
 
         // 更新今日會話數
@@ -802,8 +813,9 @@
         this.currentSessionData = null;
         this.lastRenderedData = {
             stats: null,
-            historyLength: 0,
-            currentSessionId: null
+            historyKey: null,
+            currentSessionId: null,
+            currentSessionLanguage: null
         };
 
         if (DEBUG_MODE) console.log('🎨 SessionUIRenderer 清理完成');

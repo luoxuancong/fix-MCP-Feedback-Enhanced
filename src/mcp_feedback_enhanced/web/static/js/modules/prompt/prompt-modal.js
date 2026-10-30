@@ -142,7 +142,7 @@
                 <div class="modal-container">
                     <div class="modal-header">
                         <h3 class="modal-title">${Utils.escapeHtml(modalData.title)}</h3>
-                        <button type="button" class="modal-close-btn" aria-label="關閉">×</button>
+                        <button type="button" class="modal-close-btn" aria-label="${Utils.escapeHtml(this.t('buttons.close', '關閉'))}" data-i18n-aria-label="buttons.close">×</button>
                     </div>
                     <div class="modal-body">
                         <form id="promptForm" class="prompt-form">
@@ -189,13 +189,13 @@
      */
     PromptModal.prototype.createSelectModalHTML = function(modalId, modalData) {
         const promptsHtml = modalData.prompts.map(prompt => `
-            <div class="prompt-item" data-prompt-id="${prompt.id}">
+            <div class="prompt-item" data-prompt-id="${Utils.escapeHtml(prompt.id)}">
                 <div class="prompt-item-header">
                     <h4 class="prompt-item-name">${Utils.escapeHtml(prompt.name)}</h4>
                     <span class="prompt-item-date">${this.formatDate(prompt.createdAt)}</span>
                 </div>
                 <div class="prompt-item-content">${Utils.escapeHtml(this.truncateText(prompt.content, 100))}</div>
-                ${prompt.lastUsedAt ? `<div class="prompt-item-used">最近使用：${this.formatDate(prompt.lastUsedAt)}</div>` : ''}
+                ${prompt.lastUsedAt ? `<div class="prompt-item-used">${Utils.escapeHtml(this.t('prompts.management.lastUsed', '最近使用'))}: ${this.formatDate(prompt.lastUsedAt)}</div>` : ''}
             </div>
         `).join('');
 
@@ -204,11 +204,11 @@
                 <div class="modal-container modal-large">
                     <div class="modal-header">
                         <h3 class="modal-title">${Utils.escapeHtml(modalData.title)}</h3>
-                        <button type="button" class="modal-close-btn" aria-label="關閉">×</button>
+                        <button type="button" class="modal-close-btn" aria-label="${Utils.escapeHtml(this.t('buttons.close', '關閉'))}" data-i18n-aria-label="buttons.close">×</button>
                     </div>
                     <div class="modal-body">
                         <div class="prompt-list">
-                            ${promptsHtml || '<div class="empty-state">尚無常用提示詞</div>'}
+                            ${promptsHtml || `<div class="empty-state" data-i18n="prompts.buttons.selectPromptTooltipEmpty">${Utils.escapeHtml(this.t('prompts.buttons.selectPromptTooltipEmpty', '尚無常用提示詞'))}</div>`}
                         </div>
                     </div>
                     <div class="modal-footer">
@@ -427,17 +427,10 @@
     };
 
     /**
-     * 格式化日期
+     * 格式化日期（回傳 HTML，跟介面語言，切換語言時重新格式化）
      */
     PromptModal.prototype.formatDate = function(dateString) {
-        if (!dateString) return '';
-        
-        try {
-            const date = new Date(dateString);
-            return date.toLocaleDateString() + ' ' + date.toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'});
-        } catch (error) {
-            return dateString;
-        }
+        return dateString ? Utils.Time.timestampHTML(dateString, 'datetime') : '';
     };
 
     /**

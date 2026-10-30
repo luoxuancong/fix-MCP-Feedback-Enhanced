@@ -342,10 +342,10 @@
 
             case Utils.CONSTANTS.FEEDBACK_SUBMITTED:
                 const timeStr = this.lastSubmissionTime ?
-                    new Date(this.lastSubmissionTime).toLocaleTimeString() : '';
+                    Utils.Time.formatTimestamp(this.lastSubmissionTime, { format: 'time' }) : '';
                 icon = '✅';
                 title = window.i18nManager ? window.i18nManager.t('status.submitted.title') : '回饋已提交';
-                message = window.i18nManager ? window.i18nManager.t('status.submitted.message') : '等待下次 MCP 調用';
+                message = window.i18nManager ? window.i18nManager.t('status.submitted.message') : '等待下次 MCP 呼叫';
                 if (timeStr) {
                     message += ' (' + timeStr + ')';
                 }

@@ -1,6 +1,6 @@
-# 桌面應用程式構建指南
+# 桌面應用程式建置指南
 
-本文檔說明如何構建 MCP Feedback Enhanced 的桌面應用程式。
+本文件說明如何建置 MCP Feedback Enhanced 的桌面應用程式。
 
 ## 先決條件
 
@@ -36,50 +36,50 @@ uv sync --dev
 pip install -e ".[dev]"
 ```
 
-## 構建方法
+## 建置方法
 
-### 方法 1: 使用 Makefile (推薦)
+### 方法 1: 使用 Makefile (建議)
 
 ```bash
-# 構建 Debug 版本
+# 建置 Debug 版本
 make build-desktop
 
-# 構建 Release 版本
+# 建置 Release 版本
 make build-desktop-release
 
-# 構建並測試
+# 建置並測試
 make test-desktop
 
-# 清理構建產物
+# 清理建置產物
 make clean-desktop
 
-# 完整構建流程 (包含 PyPI 包)
+# 完整建置流程 (包含 PyPI 套件)
 make build-all
 ```
 
 ### 方法 2: 直接使用 Python 腳本
 
 ```bash
-# 構建 Debug 版本
+# 建置 Debug 版本
 python scripts/build_desktop.py
 
-# 構建 Release 版本
+# 建置 Release 版本
 python scripts/build_desktop.py --release
 
-# 清理構建產物
+# 清理建置產物
 python scripts/build_desktop.py --clean
 
-# 查看幫助
+# 查看說明
 python scripts/build_desktop.py --help
 ```
 
-## 構建產物
+## 建置產物
 
-構建完成後，產物將位於：
+建置完成後，產物將位於：
 
 ```
 src/mcp_feedback_enhanced/
-├── desktop_release/                                   # 發佈用二進制文件
+├── desktop_release/                                   # 發佈用二進位檔案
 │   ├── __init__.py
 │   ├── mcp-feedback-enhanced-desktop.exe              # Windows
 │   ├── mcp-feedback-enhanced-desktop-macos-intel     # macOS Intel
@@ -98,14 +98,14 @@ src-tauri/python/mcp_feedback_enhanced_desktop/        # 開發環境模組
 
 ### 多平台支援
 
-構建腳本會自動構建以下平台的二進制文件：
+建置腳本會自動建置以下平台的二進位檔案：
 
 - **Windows**: `mcp-feedback-enhanced-desktop.exe`
 - **macOS Intel**: `mcp-feedback-enhanced-desktop-macos-intel`
 - **macOS Apple Silicon**: `mcp-feedback-enhanced-desktop-macos-arm64`
 - **Linux**: `mcp-feedback-enhanced-desktop-linux`
 
-桌面應用會根據運行平台自動選擇對應的二進制文件。
+桌面應用會根據執行平台自動選擇對應的二進位檔案。
 
 ## 測試桌面應用程式
 
@@ -121,11 +121,11 @@ make test-desktop
 
 ### Windows
 - 桌面應用程式不會顯示額外的 CMD 視窗
-- 二進制檔案: `mcp-feedback-enhanced-desktop.exe`
+- 二進位檔案: `mcp-feedback-enhanced-desktop.exe`
 
 ### Linux/macOS
-- 二進制檔案: `mcp-feedback-enhanced-desktop`
-- 自動設置執行權限
+- 二進位檔案: `mcp-feedback-enhanced-desktop`
+- 自動設定執行權限
 
 ## 故障排除
 
@@ -133,21 +133,27 @@ make test-desktop
 
 1. **Rust 未安裝**
    ```
-   ❌ Rust 未安裝，請訪問 https://rustup.rs/
+   ❌ 未找到 Rust 編譯器
+   💡 請安裝 Rust: https://rustup.rs/
    ```
    解決方案: 安裝 Rust 工具鏈
 
 2. **Tauri CLI 未安裝**
    ```
-   ⚠️ Tauri CLI 未安裝，正在安裝...
+   ⚠️  Tauri CLI 未安裝，嘗試安裝...
    ```
-   解決方案: 腳本會自動安裝，或手動執行 `cargo install tauri-cli`
+   解決方案: 腳本會自動安裝；若接著顯示 `❌ 無法安裝 Tauri CLI`，請手動執行 `cargo install tauri-cli` 查看錯誤
 
-3. **構建失敗**
+3. **建置失敗**
    ```
-   ❌ 構建失敗
+   ❌ 構建失敗: <錯誤訊息>
    ```
-   解決方案: 檢查 Rust 環境，清理後重新構建
+   或所有平台的 Tauri 建置都失敗時：
+   ```
+   ❌ 所有平台構建都失敗了
+   ❌ 沒有成功構建任何平台
+   ```
+   解決方案: 依錯誤訊息檢查 Rust 環境，再清理後重新建置：
    ```bash
    make clean-desktop
    make build-desktop
@@ -159,13 +165,13 @@ make test-desktop
 # 檢查 Rust 環境
 make check-rust
 
-# 檢查所有依賴
+# 安裝開發依賴與 pre-commit hooks
 make dev-setup
 ```
 
 ### 跨平台編譯要求
 
-構建腳本會自動安裝以下 Rust targets：
+建置腳本會自動安裝以下 Rust targets：
 
 ```bash
 # 這些 targets 會自動安裝，無需手動執行
@@ -176,69 +182,69 @@ rustup target add x86_64-unknown-linux-gnu    # Linux
 ```
 
 **注意**:
-- 本地構建通常只能成功構建當前平台的二進制文件
-- 跨平台編譯需要複雜的工具鏈配置（C 編譯器、系統庫等）
-- **完整的多平台支援在 GitHub Actions CI 中實現**
-- 發佈到 PyPI 時會自動包含所有平台的二進制文件
+- 本機建置通常只能成功建置目前平台的二進位檔案
+- 跨平台編譯需要複雜的工具鏈設定（C 編譯器、系統函式庫等）
+- **完整的多平台支援在 GitHub Actions CI 中達成**
+- 發佈到 PyPI 時會自動包含所有平台的二進位檔案
 
-## 自動化構建
+## 自動化建置
 
-### CI/CD 多平台構建
+### CI/CD 多平台建置
 
-GitHub Actions 會在各自的原生平台上構建桌面應用：
+GitHub Actions 會在各自的原生平台上建置桌面應用：
 
 ```yaml
-# 多平台構建策略
+# 多平台建置策略
 strategy:
   matrix:
     include:
-      - os: windows-latest    # Windows 原生構建
+      - os: windows-latest    # Windows 原生建置
         target: x86_64-pc-windows-msvc
-      - os: macos-latest      # macOS 原生構建
+      - os: macos-latest      # macOS 原生建置
         target: x86_64-apple-darwin
-      - os: ubuntu-latest     # Linux 原生構建
+      - os: ubuntu-latest     # Linux 原生建置
         target: x86_64-unknown-linux-gnu
 ```
 
 這確保了：
-- ✅ 每個平台在其原生環境中構建
+- ✅ 每個平台在其原生環境中建置
 - ✅ 避免跨平台編譯的複雜性
-- ✅ 最終 PyPI 包包含所有平台的二進制文件
+- ✅ 最終 PyPI 套件包含所有平台的二進位檔案
 
-### 本地自動化
+### 本機自動化
 
 ```bash
 # 完整的開發工作流程
 make dev-setup      # 初始化環境
 make quick-check    # 程式碼檢查
-make build-all      # 構建所有組件
+make build-all      # 建置所有元件
 make test-all       # 測試所有功能
 ```
 
 ## 發布流程
 
-1. **構建發布版本**
+1. **建置發布版本**
    ```bash
    make build-desktop-release
    ```
 
-2. **構建 PyPI 包**
+2. **建置 PyPI 套件**
    ```bash
    make build-all
    ```
 
-3. **驗證包內容**
+3. **驗證套件內容**
    ```bash
-   # 檢查桌面應用程式是否包含在包中
+   # 檢查桌面應用程式是否包含在套件中
    tar -tf dist/*.tar.gz | grep desktop
    ```
 
-桌面應用程式現在已完全集成到 PyPI 包中，包含所有主要平台的二進制文件，用戶安裝後可直接使用 `--desktop` 選項啟動。
+桌面應用程式現在已完全整合到 PyPI 套件中，包含所有主要平台的二進位檔案，使用者安裝後可直接使用 `--desktop` 選項啟動。
 
-### 平台兼容性
+### 平台相容性
 
 - **Windows**: 支援 x64 架構
 - **macOS**: 支援 Intel 和 Apple Silicon (M1/M2) 架構
 - **Linux**: 支援 x64 架構
 
-桌面應用會自動檢測運行平台並選擇對應的二進制文件。
+桌面應用會自動偵測執行平台並選擇對應的二進位檔案。

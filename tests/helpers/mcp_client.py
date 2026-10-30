@@ -5,11 +5,31 @@ MCP 客戶端模擬器 - 簡化版本
 
 import asyncio
 import json
+import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
 from .test_utils import PerformanceTimer
+
+
+# 伺服器子行程不得開真的瀏覽器：前端載入後會把預設設定寫進家目錄。
+# 開瀏覽器的兩條路（webbrowser.open、WSL 的 cmd.exe）都經過 smart_browser_open，
+# 一併換成只把網址記到（已隔離的）家目錄的替身，再照常啟動伺服器。
+BROWSER_LOG_NAME = "webbrowser-open.log"
+_SERVER_BOOTSTRAP = f"""
+import pathlib, runpy, webbrowser
+from mcp_feedback_enhanced.web.utils import browser
+
+def _fake_open(url, *args, **kwargs):
+    with open(pathlib.Path.home() / {BROWSER_LOG_NAME!r}, "a", encoding="utf-8") as f:
+        f.write(url + "\\n")
+    return True
+
+webbrowser.open = browser.smart_browser_open = _fake_open
+runpy.run_module("mcp_feedback_enhanced", run_name="__main__", alter_sys=True)
+"""
 
 
 class SimpleMCPClient:
@@ -26,8 +46,10 @@ class SimpleMCPClient:
     async def start_server(self) -> bool:
         """啟動 MCP 服務器"""
         try:
-            # 使用正確的 uv run 命令啟動 MCP 服務器
-            cmd = ["uv", "run", "python", "-m", "mcp_feedback_enhanced"]
+            # 用跑測試的同一個直譯器啟動 MCP 服務器（先換掉開瀏覽器的函式）。
+            # 不用 uv run：它會在 pyproject 有變動時同步 .venv、重寫 uv.lock，
+            # 動到開發者的環境，exe 被占用時同步失敗，伺服器就起不來
+            cmd = [sys.executable, "-c", _SERVER_BOOTSTRAP]
 
             self.server_process = subprocess.Popen(
                 cmd,
@@ -39,6 +61,9 @@ class SimpleMCPClient:
                 cwd=Path.cwd(),
                 encoding="utf-8",  # 明確指定 UTF-8 編碼
                 errors="replace",  # 處理編碼錯誤
+                # 預設埠 8765 被佔用時，非測試模式會把 cmdline 含 mcp_feedback_enhanced
+                # 的行程（可能是使用者正在用的實例）關掉；測試模式關掉清理，埠交給系統分配
+                env={**os.environ, "MCP_TEST_MODE": "true", "MCP_WEB_PORT": "0"},
             )
 
             self.stdin = self.server_process.stdin

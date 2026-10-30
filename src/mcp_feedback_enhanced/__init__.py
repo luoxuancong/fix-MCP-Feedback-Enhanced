@@ -11,13 +11,12 @@ MCP Interactive Feedback Enhanced
 特色：
 - Web UI 介面支援
 - 智慧環境檢測
-- 命令執行功能
 - 圖片上傳支援
 - 現代化深色主題
 - 重構的模組化架構
 """
 
-__version__ = "2.6.0"
+__version__ = "2.8.5"
 __author__ = "Minidoracat"
 __email__ = "minidora0702@gmail.com"
 
@@ -47,6 +46,8 @@ __all__ = [
 
 def main():
     """主要入口點，用於 uvx 執行"""
-    from .__main__ import main as cli_main
+    # 延遲匯入：__main__ 匯入時會設定 Windows 的警告過濾與事件迴圈策略，
+    # 只在 CLI 進入點執行，不影響單純 import 套件的程式
+    from .__main__ import main as cli_main  # noqa: PLC0415
 
     return cli_main()

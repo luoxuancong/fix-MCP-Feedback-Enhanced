@@ -1,7 +1,7 @@
 /**
  * MCP Feedback Enhanced - 工具模組
  * ================================
- * 
+ *
  * 提供共用的工具函數和常數定義
  */
 
@@ -16,7 +16,7 @@
      * 工具函數模組 - 擴展現有的 Utils 物件
      */
     Object.assign(window.MCPFeedback.Utils, {
-        
+
         /**
          * 格式化檔案大小
          * @param {number} bytes - 位元組數
@@ -28,16 +28,6 @@
             const sizes = ['Bytes', 'KB', 'MB', 'GB'];
             const i = Math.floor(Math.log(bytes) / Math.log(k));
             return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
-        },
-
-        /**
-         * 生成唯一 ID
-         * @param {string} prefix - ID 前綴
-         * @returns {string} 唯一 ID
-         */
-        generateId: function(prefix) {
-            prefix = prefix || 'id';
-            return prefix + '_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9);
         },
 
         /**
@@ -169,11 +159,11 @@
          * @returns {Promise<boolean>} 複製是否成功
          */
         copyToClipboard: function(text, successMessage, errorMessage) {
-            successMessage = successMessage || (window.i18nManager ? 
-                window.i18nManager.t('utils.copySuccess', '已複製到剪貼板') : 
-                '已複製到剪貼板');
-            errorMessage = errorMessage || (window.i18nManager ? 
-                window.i18nManager.t('utils.copyError', '複製失敗') : 
+            successMessage = successMessage || (window.i18nManager ?
+                window.i18nManager.t('utils.copySuccess', '已複製到剪貼簿') :
+                '已複製到剪貼簿');
+            errorMessage = errorMessage || (window.i18nManager ?
+                window.i18nManager.t('utils.copyError', '複製失敗') :
                 '複製失敗');
 
             return new Promise(function(resolve) {
@@ -266,110 +256,10 @@
          * @param {string} type - 訊息類型 (success, error, warning, info)
          * @param {number} duration - 顯示時間（毫秒）
          */
-        showMessage: function(messageOrCode, type, duration) {
-            // 處理訊息代碼物件
-            let actualMessage = messageOrCode;
-            let actualType = type || 'info';
-            
-            if (typeof messageOrCode === 'object' && messageOrCode.code) {
-                // 使用 i18n 系統翻譯訊息代碼
-                if (window.i18nManager) {
-                    actualMessage = window.i18nManager.t(messageOrCode.code, messageOrCode.params);
-                } else {
-                    // 改善 fallback 機制：提供基本的英文訊息
-                    actualMessage = this.getFallbackMessage(messageOrCode.code, messageOrCode.params);
-                }
-                // 使用訊息物件中的嚴重程度
-                actualType = messageOrCode.severity || type || 'info';
-            }
-            
-            // 呼叫內部顯示方法
-            return this._displayMessage(actualMessage, actualType, duration);
+        showMessage: function(message, type, duration) {
+            return this._displayMessage(message, type, duration);
         },
-        
-        /**
-         * 獲取 fallback 訊息
-         * 當 i18n 系統尚未載入時使用
-         * @param {string} code - 訊息代碼
-         * @param {Object} params - 參數
-         * @returns {string} fallback 訊息
-         */
-        getFallbackMessage: function(code, params) {
-            // 基本的 fallback 訊息對照表
-            const fallbackMessages = {
-                // 系統相關
-                'system.connectionEstablished': 'WebSocket connection established',
-                'system.connectionLost': 'WebSocket connection lost',
-                'system.connectionReconnecting': 'Reconnecting...',
-                'system.connectionReconnected': 'Reconnected',
-                'system.connectionFailed': 'Connection failed',
-                'system.websocketError': 'WebSocket error',
-                'system.websocketReady': 'WebSocket ready',
-                'system.memoryPressure': 'Memory pressure cleanup',
-                'system.shutdown': 'System shutdown',
-                'system.processKilled': 'Process killed',
-                'system.heartbeatStopped': 'Heartbeat stopped',
-                
-                // 會話相關
-                'session.noActiveSession': 'No active session',
-                'session.created': 'New session created',
-                'session.updated': 'Session updated',
-                'session.expired': 'Session expired',
-                'session.timeout': 'Session timed out',
-                'session.cleaned': 'Session cleaned',
-                'session.feedbackSubmitted': 'Feedback submitted successfully',
-                'session.userMessageRecorded': 'User message recorded',
-                'session.historySaved': 'Session history saved',
-                'session.historyLoaded': 'Session history loaded',
-                
-                // 設定相關
-                'settings.saved': 'Settings saved',
-                'settings.loaded': 'Settings loaded',
-                'settings.cleared': 'Settings cleared',
-                'settings.saveFailed': 'Save failed',
-                'settings.loadFailed': 'Load failed',
-                'settings.clearFailed': 'Clear failed',
-                'settings.setFailed': 'Set failed',
-                'settings.logLevelUpdated': 'Log level updated',
-                'settings.invalidLogLevel': 'Invalid log level',
-                
-                // 錯誤相關
-                'error.generic': 'An error occurred',
-                'error.userMessageFailed': 'Failed to add user message',
-                'error.getSessionsFailed': 'Failed to get sessions',
-                'error.getLogLevelFailed': 'Failed to get log level',
-                'error.command': 'Command execution error',
-                'error.resourceCleanup': 'Resource cleanup error',
-                'error.processing': 'Processing error',
-                
-                // 通知相關
-                'notification.autoplayBlocked': 'Browser blocked autoplay, click page to enable sound',
-                
-                // 預設訊息
-                'default': 'System message'
-            };
-            
-            // 嘗試獲取對應的 fallback 訊息
-            let message = fallbackMessages[code] || fallbackMessages['default'];
-            
-            // 處理參數替換（簡單版本）
-            if (params && typeof params === 'object') {
-                for (const key in params) {
-                    if (params.hasOwnProperty(key)) {
-                        const placeholder = '{{' + key + '}}';
-                        message = message.replace(placeholder, params[key]);
-                    }
-                }
-            }
-            
-            // 在開發模式下顯示警告
-            if (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') {
-                console.warn('[i18n] Fallback message used for:', code, '→', message);
-            }
-            
-            return message;
-        },
-        
+
         /**
          * 內部方法：實際顯示訊息
          * @private
@@ -423,18 +313,21 @@
 
 
         /**
-         * HTML 轉義函數
-         * @param {string} text - 要轉義的文字
+         * HTML 轉義函數，連引號一起轉義，可安全放進元素內容與屬性值
+         * @param {*} text - 要轉義的值（null / undefined 視為空字串）
          * @returns {string} 轉義後的文字
          */
         escapeHtml: function(text) {
-            if (typeof text !== 'string') {
-                return text;
+            if (text === null || text === undefined) {
+                return '';
             }
 
-            const div = document.createElement('div');
-            div.textContent = text;
-            return div.innerHTML;
+            return String(text)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
         },
 
         /**
@@ -454,10 +347,8 @@
 
             // 預設設定（優化後的值）
             DEFAULT_HEARTBEAT_FREQUENCY: 60000,  // 從 30 秒調整為 60 秒，減少網路負載
-            DEFAULT_TAB_HEARTBEAT_FREQUENCY: 10000,  // 從 5 秒調整為 10 秒，減少標籤頁檢查頻率
             DEFAULT_RECONNECT_DELAY: 1000,
             MAX_RECONNECT_ATTEMPTS: 5,
-            TAB_EXPIRED_THRESHOLD: 60000,  // 從 30 秒調整為 60 秒，與心跳頻率保持一致
 
             // 訊息類型
             MESSAGE_SUCCESS: 'success',

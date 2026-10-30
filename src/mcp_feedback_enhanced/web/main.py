@@ -3,12 +3,14 @@
 Web UI 主要管理類
 
 基於 FastAPI 的 Web 用戶介面主要管理類，採用現代化架構設計。
-提供完整的回饋收集、圖片上傳、命令執行等功能。
+提供回饋收集、圖片上傳、會話管理等功能。
 """
 
 import asyncio
 import concurrent.futures
 import os
+import socket
+import sys
 import threading
 import time
 import uuid
@@ -16,12 +18,15 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import psutil
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from fastapi.websockets import WebSocketState
 
+from ..debug import user_notice
 from ..debug import web_debug_log as debug_log
 from ..utils.error_handler import ErrorHandler, ErrorType
 from ..utils.memory_monitor import get_memory_monitor
@@ -91,8 +96,6 @@ class WebUIManager:
                         debug_log(f"自動切換到可用端口: {original_port} → {self.port}")
         elif preferred_port == 0:
             # 如果偏好端口為 0，使用系統自動分配
-            import socket
-
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                 s.bind((self.host, 0))
                 self.port = s.getsockname()[1]
@@ -114,9 +117,6 @@ class WebUIManager:
         self.current_session: WebFeedbackSession | None = None
         self.sessions: dict[str, WebFeedbackSession] = {}  # 保留用於向後兼容
 
-        # 全局標籤頁狀態管理 - 跨會話保持
-        self.global_active_tabs: dict[str, dict] = {}
-
         # 會話更新通知標記
         self._pending_session_update = False
 
@@ -132,6 +132,8 @@ class WebUIManager:
         }
 
         self.server_thread: threading.Thread | None = None
+        # 目前這次嘗試的 uvicorn 伺服器；設 should_exit 可讓伺服器執行緒結束
+        self.server: uvicorn.Server | None = None
         self.server_process = None
         self.desktop_app_instance: Any = None  # 桌面應用實例引用
 
@@ -210,8 +212,12 @@ class WebUIManager:
         compression_manager = get_compression_manager()
         config = compression_manager.config
 
-        # 添加 Gzip 壓縮中間件
-        self.app.add_middleware(GZipMiddleware, minimum_size=config.minimum_size)
+        # 添加 Gzip 壓縮中間件（MCP_GZIP_MIN_SIZE／MCP_GZIP_LEVEL）
+        self.app.add_middleware(
+            GZipMiddleware,
+            minimum_size=config.minimum_size,
+            compresslevel=config.compression_level,
+        )
 
         # 添加緩存和壓縮統計中間件
         @self.app.middleware("http")
@@ -327,7 +333,7 @@ class WebUIManager:
             raise RuntimeError(f"Templates directory not found: {web_templates_path}")
 
     def create_session(self, project_directory: str, summary: str) -> str:
-        """創建新的回饋會話 - 重構為單一活躍會話模式，保留標籤頁狀態"""
+        """創建新的回饋會話 - 重構為單一活躍會話模式"""
         # 保存舊會話的引用和 WebSocket 連接
         old_session = self.current_session
         old_websocket = None
@@ -345,16 +351,12 @@ class WebUIManager:
                 f"處理舊會話 {old_session.session_id} 的狀態轉換，當前狀態: {old_session.status.value}"
             )
 
-            # 保存標籤頁狀態到全局
-            if hasattr(old_session, "active_tabs"):
-                self._merge_tabs_to_global(old_session.active_tabs)
-
             # 如果舊會話是已提交狀態，進入下一步（已完成）
             if old_session.status == SessionStatus.FEEDBACK_SUBMITTED:
                 debug_log(
                     f"舊會話 {old_session.session_id} 進入下一步：已提交 → 已完成"
                 )
-                success = old_session.next_step("反饋已處理，會話完成")
+                success = old_session.next_step("回饋已處理，會話完成")
                 if success:
                     debug_log(f"✅ 舊會話 {old_session.session_id} 成功進入已完成狀態")
                 else:
@@ -374,16 +376,12 @@ class WebUIManager:
             # 同步清理會話資源（但保留 WebSocket 連接）
             old_session._cleanup_sync()
 
-        # 將全局標籤頁狀態繼承到新會話
-        session.active_tabs = self.global_active_tabs.copy()
-
         # 設置為當前活躍會話
         self.current_session = session
         # 同時保存到字典中以保持向後兼容
         self.sessions[session_id] = session
 
         debug_log(f"創建新的活躍會話: {session_id}")
-        debug_log(f"繼承 {len(session.active_tabs)} 個活躍標籤頁")
 
         # 處理WebSocket連接轉移
         if old_websocket:
@@ -431,52 +429,6 @@ class WebUIManager:
                 del self.sessions[session_id]
 
             debug_log("已清空當前活躍會話")
-
-    def _merge_tabs_to_global(self, session_tabs: dict):
-        """將會話的標籤頁狀態合併到全局狀態"""
-        current_time = time.time()
-        expired_threshold = 60  # 60秒過期閾值
-
-        # 清理過期的全局標籤頁
-        self.global_active_tabs = {
-            tab_id: tab_info
-            for tab_id, tab_info in self.global_active_tabs.items()
-            if current_time - tab_info.get("last_seen", 0) <= expired_threshold
-        }
-
-        # 合併會話標籤頁到全局
-        for tab_id, tab_info in session_tabs.items():
-            if current_time - tab_info.get("last_seen", 0) <= expired_threshold:
-                self.global_active_tabs[tab_id] = tab_info
-
-        debug_log(f"合併標籤頁狀態，全局活躍標籤頁數量: {len(self.global_active_tabs)}")
-
-    def get_global_active_tabs_count(self) -> int:
-        """獲取全局活躍標籤頁數量"""
-        current_time = time.time()
-        expired_threshold = 60
-
-        # 清理過期標籤頁並返回數量
-        valid_tabs = {
-            tab_id: tab_info
-            for tab_id, tab_info in self.global_active_tabs.items()
-            if current_time - tab_info.get("last_seen", 0) <= expired_threshold
-        }
-
-        self.global_active_tabs = valid_tabs
-        return len(valid_tabs)
-
-    async def broadcast_to_active_tabs(self, message: dict):
-        """向所有活躍標籤頁廣播消息"""
-        if not self.current_session or not self.current_session.websocket:
-            debug_log("沒有活躍的 WebSocket 連接，無法廣播消息")
-            return
-
-        try:
-            await self.current_session.websocket.send_json(message)
-            debug_log(f"已廣播消息到活躍標籤頁: {message.get('type', 'unknown')}")
-        except Exception as e:
-            debug_log(f"廣播消息失敗: {e}")
 
     def start_server(self):
         """啟動 Web 伺服器（優化版本，支援並行初始化）"""
@@ -539,6 +491,7 @@ class WebUIManager:
                     )
 
                     server_instance = uvicorn.Server(config)
+                    self.server = server_instance
 
                     # 創建事件循環並啟動服務器
                     async def serve_with_async_init(server=server_instance):
@@ -610,14 +563,18 @@ class WebUIManager:
         # 等待伺服器啟動
         time.sleep(2)
 
-    def open_browser(self, url: str):
-        """開啟瀏覽器"""
+    def open_browser(self, url: str) -> bool:
+        """開啟瀏覽器；失敗時無條件提示使用者附上網址，讓使用者能手動開啟"""
         try:
-            browser_opener = get_browser_opener()
-            browser_opener(url)
-            debug_log(f"已開啟瀏覽器：{url}")
+            opened = get_browser_opener()(url)
         except Exception as e:
             debug_log(f"無法開啟瀏覽器: {e}")
+            opened = False
+        if opened:
+            debug_log(f"已開啟瀏覽器：{url}")
+        else:
+            user_notice(f"無法自動開啟瀏覽器，請手動開啟：{url}")
+        return opened
 
     async def smart_open_browser(self, url: str) -> bool:
         """智能開啟瀏覽器 - 檢測是否已有活躍標籤頁
@@ -664,14 +621,16 @@ class WebUIManager:
             url: Web 服務 URL
 
         Returns:
-            bool: True 表示成功啟動桌面應用程式
+            bool: True 表示桌面應用程式已啟動；False 表示啟動失敗，
+            由呼叫端決定退回 Web 模式（本方法不再自行開瀏覽器）
         """
         try:
             # 嘗試導入桌面應用程式模組
             def import_desktop_app():
                 # 首先嘗試從發佈包位置導入
                 try:
-                    from mcp_feedback_enhanced.desktop_app import (
+                    # 延遲匯入：desktop_app 匯入本模組，頂層匯入會循環
+                    from mcp_feedback_enhanced.desktop_app import (  # noqa: PLC0415
                         launch_desktop_app as desktop_func,
                     )
 
@@ -681,8 +640,6 @@ class WebUIManager:
                     debug_log("發佈包中未找到桌面應用程式模組，嘗試開發環境...")
 
                 # 回退到開發環境路徑
-                import sys
-
                 project_root = os.path.dirname(
                     os.path.dirname(os.path.dirname(__file__))
                 )
@@ -690,7 +647,8 @@ class WebUIManager:
                 if desktop_module_path not in sys.path:
                     sys.path.insert(0, desktop_module_path)
                 try:
-                    from mcp_feedback_enhanced_desktop import (  # type: ignore
+                    # 延遲匯入：模組路徑在上面才加進 sys.path
+                    from mcp_feedback_enhanced_desktop import (  # type: ignore # noqa: PLC0415
                         launch_desktop_app as dev_func,
                     )
 
@@ -710,15 +668,9 @@ class WebUIManager:
             debug_log("桌面應用程式啟動成功")
             return True
 
-        except ImportError as e:
-            debug_log(f"無法導入桌面應用程式模組: {e}")
-            debug_log("回退到瀏覽器模式...")
-            self.open_browser(url)
-            return False
         except Exception as e:
-            debug_log(f"桌面應用程式啟動失敗: {e}")
-            debug_log("回退到瀏覽器模式...")
-            self.open_browser(url)
+            # 原因要讓使用者看到：Defender 隔離、glibc、Gatekeeper 三者處置完全不同
+            user_notice(f"桌面應用程式無法啟動：{e}")
             return False
 
     def close_desktop_app(self):
@@ -820,23 +772,13 @@ class WebUIManager:
 
                 # 檢查連接是否已關閉
                 if hasattr(websocket, "client_state"):
-                    try:
-                        # 嘗試從 starlette 導入（FastAPI 基於 Starlette）
-                        import starlette.websockets  # type: ignore[import-not-found]
-
-                        if hasattr(starlette.websockets, "WebSocketState"):
-                            WebSocketState = starlette.websockets.WebSocketState
-                            if websocket.client_state != WebSocketState.CONNECTED:
-                                debug_log(
-                                    f"準確檢測：WebSocket 狀態不是 CONNECTED，而是 {websocket.client_state}"
-                                )
-                                # 清理死連接
-                                self.current_session.websocket = None
-                                return False
-                    except ImportError:
-                        # 如果導入失敗，使用替代方法
-                        debug_log("無法導入 WebSocketState，使用替代方法檢測連接")
-                        # 跳過狀態檢查，直接測試連接
+                    if websocket.client_state != WebSocketState.CONNECTED:
+                        debug_log(
+                            f"準確檢測：WebSocket 狀態不是 CONNECTED，而是 {websocket.client_state}"
+                        )
+                        # 清理死連接
+                        self.current_session.websocket = None
+                        return False
 
                 # 如果連接看起來是活的，嘗試發送 ping（非阻塞）
                 # 注意：FastAPI WebSocket 沒有內建的 ping 方法，這裡使用自定義消息
@@ -957,7 +899,7 @@ class WebUIManager:
         cleaned_count = 0
 
         for i in range(max_cleanup):
-            session_id, session, priority = sessions_to_clean[i]
+            session_id, session, _priority = sessions_to_clean[i]
             try:
                 # 使用增強清理方法
                 session._cleanup_sync_enhanced(CleanupReason.MEMORY_PRESSURE)
@@ -1027,8 +969,6 @@ class WebUIManager:
 
         # 計算內存使用（如果可能）
         try:
-            import psutil
-
             process = psutil.Process()
             stats["memory_usage_mb"] = round(
                 process.memory_info().rss / (1024 * 1024), 2
@@ -1129,13 +1069,17 @@ async def launch_web_feedback_ui(
     # 使用根路徑 URL
     feedback_url = manager.get_server_url()  # 直接使用根路徑
 
-    if desktop_mode:
-        # 桌面模式：啟動桌面應用程式
-        debug_log("檢測到桌面模式，啟動桌面應用程式...")
-        has_active_tabs = await manager.launch_desktop_app(feedback_url)
-    else:
-        # Web 模式：智能開啟瀏覽器
-        has_active_tabs = await manager.smart_open_browser(feedback_url)
+    if desktop_mode and not await manager.launch_desktop_app(feedback_url):
+        # 桌面殼起不來（binary 缺失、被防毒隔離、glibc／Gatekeeper 擋下、隨即退出）：
+        # 本 process 改走 Web 模式。清掉環境變數是唯一的狀態來源——之後每次呼叫
+        # 都走 smart_open_browser（含活躍分頁偵測與會話更新通知），不會每次再試桌面、
+        # 再開一個新分頁。重啟 MCP server 會重新讀 IDE 設定再試桌面。
+        user_notice(f"本次改用瀏覽器介面：{feedback_url}")
+        os.environ.pop("MCP_DESKTOP_MODE", None)
+        desktop_mode = False
+
+    # 桌面殼本身就是介面；Web 模式才智能開啟瀏覽器（含活躍分頁偵測）
+    has_active_tabs = desktop_mode or await manager.smart_open_browser(feedback_url)
 
     debug_log(f"[DEBUG] 服務器地址: {feedback_url}")
 
@@ -1180,7 +1124,7 @@ if __name__ == "__main__":
 
 ## 🎯 任務完成摘要
 
-我已成功為 **mcp-feedback-enhanced** 專案實現了 Markdown 語法顯示功能！
+我已成功為 **mcp-feedback-enhanced** 專案實作了 Markdown 語法顯示功能！
 
 ### ✅ 完成的功能
 
@@ -1190,9 +1134,9 @@ if __name__ == "__main__":
    - *斜體文字* 使用單星號
    - `行內程式碼` 使用反引號
 3. **程式碼區塊**
-4. **列表功能**
-   - 無序列表項目
-   - 有序列表項目
+4. **清單功能**
+   - 無序清單項目
+   - 有序清單項目
 
 ### 📋 技術實作
 
@@ -1204,7 +1148,7 @@ element.innerHTML = renderedContent;
 
 ### 🔗 相關連結
 
-- [marked.js 官方文檔](https://marked.js.org/)
+- [marked.js 官方文件](https://marked.js.org/)
 - [DOMPurify 安全清理](https://github.com/cure53/DOMPurify)
 
 > **注意**: 此功能包含 XSS 防護，使用 DOMPurify 進行 HTML 清理。
@@ -1212,8 +1156,6 @@ element.innerHTML = renderedContent;
 ---
 
 **測試狀態**: ✅ 功能正常運作"""
-
-            from ..debug import debug_log
 
             debug_log("啟動 Web UI 測試...")
             debug_log(f"專案目錄: {project_dir}")

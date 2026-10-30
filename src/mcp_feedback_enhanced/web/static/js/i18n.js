@@ -8,38 +8,31 @@
 
 class I18nManager {
     constructor() {
-        this.currentLanguage = this.getDefaultLanguage();
+        // 伺服器在 MCP_LANGUAGE 合法時輸出 <html data-forced-language>，沒指定就沒有這個屬性
+        this.forcedLanguage = document.documentElement.getAttribute('data-forced-language');
+        this.currentLanguage = this.forcedLanguage || this.getBrowserLanguage();
         this.translations = {};
         this.loadingPromise = null;
     }
-    
-    getDefaultLanguage() {
-        // 1. 先檢查本地儲存的設定
-        const savedLanguage = localStorage.getItem('language');
-        if (savedLanguage && ['zh-TW', 'zh-CN', 'en'].includes(savedLanguage)) {
-            console.log('🌐 使用儲存的語言設定:', savedLanguage);
-            return savedLanguage;
-        }
-        
-        // 2. 檢查瀏覽器語言
+
+    // MCP_LANGUAGE 指定期間，ui_settings.json 的 language 不覆蓋介面語言，也不被改寫
+    isLanguageForced() {
+        return Boolean(this.forcedLanguage);
+    }
+
+    getBrowserLanguage() {
         const browserLang = navigator.language || navigator.userLanguage;
         console.log('🌐 瀏覽器語言:', browserLang);
-        
+
         if (browserLang.startsWith('zh-TW') || browserLang.includes('Hant')) {
-            console.log('🌐 偵測到繁體中文環境');
             return 'zh-TW';
         }
         if (browserLang.startsWith('zh') || browserLang.includes('Hans')) {
-            console.log('🌐 偵測到簡體中文環境');
             return 'zh-CN';
         }
         if (browserLang.startsWith('en')) {
-            console.log('🌐 偵測到英文環境');
             return 'en';
         }
-        
-        // 3. 預設使用繁體中文
-        console.log('🌐 使用預設語言: zh-TW');
         return 'zh-TW';
     }
 
@@ -153,9 +146,6 @@ class I18nManager {
             // 更新所有語言選擇器（包括現代化版本）
             this.setupLanguageSelectors();
 
-            // 更新 HTML lang 屬性
-            document.documentElement.lang = language;
-
             console.log(`✅ i18nManager 語言已切換到: ${language}`);
         } else {
             console.warn(`❌ i18nManager 不支援的語言: ${language}`);
@@ -163,6 +153,9 @@ class I18nManager {
     }
 
     applyTranslations() {
+        // <html lang> 跟著實際套用的語言，第一次載入與切換語言都會經過這裡
+        document.documentElement.lang = this.currentLanguage;
+
         // 翻譯所有有 data-i18n 屬性的元素
         const elements = document.querySelectorAll('[data-i18n]');
         elements.forEach(element => {
@@ -203,6 +196,16 @@ class I18nManager {
             }
         });
 
+        // 依新語言重新格式化 TimeUtils.timestampHTML 產生的時間
+        const TimeUtils = window.MCPFeedback && window.MCPFeedback.Utils && window.MCPFeedback.Utils.Time;
+        if (TimeUtils) {
+            document.querySelectorAll('[data-timestamp]').forEach(element => {
+                element.textContent = TimeUtils.formatTimestamp(Number(element.getAttribute('data-timestamp')), {
+                    format: element.getAttribute('data-time-format')
+                });
+            });
+        }
+
         // 更新動態內容
         this.updateDynamicContent();
 
@@ -213,9 +216,6 @@ class I18nManager {
     }
 
     updateDynamicContent() {
-        // 只更新終端歡迎信息，不要覆蓋 AI 摘要
-        this.updateTerminalWelcome();
-
         // 更新會話管理相關的動態內容
         this.updateSessionManagementContent();
 
@@ -235,21 +235,13 @@ class I18nManager {
             if (window.feedbackApp.uiManager && typeof window.feedbackApp.uiManager.updateStatusIndicator === 'function') {
                 window.feedbackApp.uiManager.updateStatusIndicator();
             }
-
-
         }
-    }
 
-    updateTerminalWelcome() {
-        const commandOutput = document.getElementById('commandOutput');
-        if (commandOutput && window.feedbackApp && window.feedbackApp.isInitialized) {
-            const welcomeTemplate = this.t('dynamic.terminalWelcome');
-            if (welcomeTemplate && welcomeTemplate !== 'dynamic.terminalWelcome') {
-                // 使用 currentSessionId 而不是 sessionId
-                const sessionId = window.feedbackApp.currentSessionId || window.feedbackApp.sessionId || 'unknown';
-                const welcomeMessage = welcomeTemplate.replace('{sessionId}', sessionId);
-                commandOutput.textContent = welcomeMessage;
-            }
+        // 自動提交狀態按鈕：上面的 data-i18n 會把文字蓋回「已停用」，依按鈕目前狀態與秒數重繪
+        const autoSubmitStatus = document.getElementById('autoSubmitStatus');
+        if (autoSubmitStatus && window.feedbackApp && typeof window.feedbackApp.updateAutoSubmitStatus === 'function') {
+            const enabled = autoSubmitStatus.classList.contains('enabled');
+            window.feedbackApp.updateAutoSubmitStatus(enabled ? 'enabled' : 'disabled', autoSubmitStatus.dataset.timeout);
         }
     }
 
@@ -279,7 +271,7 @@ class I18nManager {
         const statusBadges = document.querySelectorAll('.status-badge');
         statusBadges.forEach(badge => {
             const statusClass = Array.from(badge.classList).find(cls =>
-                ['waiting', 'active', 'completed', 'error', 'connecting', 'connected', 'disconnected'].includes(cls)
+                ['waiting', 'active', 'feedback_submitted', 'completed', 'error', 'closed', 'connecting', 'connected', 'disconnected'].includes(cls)
             );
             if (statusClass && window.MCPFeedback && window.MCPFeedback.Utils && window.MCPFeedback.Utils.Status) {
                 badge.textContent = window.MCPFeedback.Utils.Status.getStatusText(statusClass);
@@ -288,26 +280,10 @@ class I18nManager {
     }
 
     updateConnectionMonitorContent() {
-        // 更新連線監控器中的動態文字
+        // 連線監控器的延遲、重連次數與頂部連線狀態文字都在 updateDisplay 依目前語言重繪
         if (window.feedbackApp && window.feedbackApp.connectionMonitor) {
-            // 觸發連線監控器重新更新顯示
             if (typeof window.feedbackApp.connectionMonitor.updateDisplay === 'function') {
                 window.feedbackApp.connectionMonitor.updateDisplay();
-            }
-        }
-
-        // 更新連線狀態文字
-        const statusText = document.querySelector('.status-text');
-        if (statusText && window.MCPFeedback && window.MCPFeedback.Utils && window.MCPFeedback.Utils.Status) {
-            // 從元素的類名或數據屬性中獲取狀態
-            const indicator = statusText.closest('.connection-indicator');
-            if (indicator) {
-                const statusClass = Array.from(indicator.classList).find(cls =>
-                    ['connecting', 'connected', 'disconnected', 'reconnecting'].includes(cls)
-                );
-                if (statusClass) {
-                    statusText.textContent = window.MCPFeedback.Utils.Status.getConnectionStatusText(statusClass);
-                }
             }
         }
     }

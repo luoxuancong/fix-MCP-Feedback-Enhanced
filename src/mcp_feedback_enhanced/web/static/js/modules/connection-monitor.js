@@ -24,7 +24,9 @@
         this.lastPingTime = null;
         this.latencyHistory = [];
         this.maxLatencyHistory = 20;
-        this.reconnectCount = 0;
+        this.reconnectCount = 0;   // 整頁累計的重連次數（統計面板）
+        this.reconnectAttempt = 0; // 這次斷線的第幾次重連（頂部狀態），恢復連線時歸零
+        this.connectionTimer = null;
         this.messageCount = 0;
         
         // 連線品質指標
@@ -76,10 +78,15 @@
         
         this.isMonitoring = true;
         this.connectionStartTime = Date.now();
-        this.reconnectCount = 0;
         this.messageCount = 0;
         this.latencyHistory = [];
-        
+
+        // 連線時間只在連線期間每秒更新；斷線時 stopMonitoring 停掉並顯示 --:--，重連後從新連線起算
+        const self = this;
+        this.connectionTimer = setInterval(function() {
+            self.updateDisplay();
+        }, 1000);
+
         console.log('🔍 開始連線監控');
         this.updateDisplay();
     };
@@ -91,6 +98,10 @@
         this.isMonitoring = false;
         this.connectionStartTime = null;
         this.lastPingTime = null;
+        if (this.connectionTimer) {
+            clearInterval(this.connectionTimer);
+            this.connectionTimer = null;
+        }
         
         console.log('🔍 停止連線監控');
         this.updateDisplay();
@@ -101,14 +112,7 @@
      */
     ConnectionMonitor.prototype.updateConnectionStatus = function(status, message) {
         console.log('🔍 連線狀態更新:', status, message);
-
-        // 更新狀態顯示
-        if (this.statusText) {
-            // 使用 i18n 翻譯或提供的訊息
-            const displayText = message || (window.MCPFeedback && window.MCPFeedback.Utils && window.MCPFeedback.Utils.Status ?
-                window.MCPFeedback.Utils.Status.getConnectionStatusText(status) : status);
-            this.statusText.textContent = displayText;
-        }
+        this.status = status;
 
         // 更新狀態圖示
         if (this.statusIcon) {
@@ -133,39 +137,16 @@
             indicator.className = 'connection-indicator ' + status;
         }
         
-        // 更新精簡的頂部狀態指示器（現在是緊湊版）
+        // 更新精簡的頂部狀態指示器（現在是緊湊版）；文字在 updateDisplay 依目前語言重繪
         const minimalIndicator = document.getElementById('connectionStatusMinimal');
         if (minimalIndicator) {
             minimalIndicator.className = 'connection-status-compact ' + status;
-            const statusText = minimalIndicator.querySelector('.status-text');
-            if (statusText) {
-                let statusKey = '';
-                switch (status) {
-                    case 'connected':
-                        statusKey = 'connectionMonitor.connected';
-                        break;
-                    case 'connecting':
-                        statusKey = 'connectionMonitor.connecting';
-                        break;
-                    case 'disconnected':
-                        statusKey = 'connectionMonitor.disconnected';
-                        break;
-                    case 'reconnecting':
-                        statusKey = 'connectionMonitor.reconnecting';
-                        break;
-                    default:
-                        statusKey = 'connectionMonitor.unknown';
-                }
-                statusText.setAttribute('data-i18n', statusKey);
-                if (window.i18nManager) {
-                    statusText.textContent = window.i18nManager.t(statusKey);
-                }
-            }
         }
         
         // 處理特殊狀態
         switch (status) {
             case 'connected':
+                this.reconnectAttempt = 0;
                 if (!this.isMonitoring) {
                     this.startMonitoring();
                 }
@@ -176,6 +157,7 @@
                 break;
             case 'reconnecting':
                 this.reconnectCount++;
+                this.reconnectAttempt++;
                 break;
         }
         
@@ -340,7 +322,7 @@
         
         // 更新重連次數
         if (this.reconnectCountDisplay) {
-            const reconnectLabel = window.i18nManager ? window.i18nManager.t('connectionMonitor.reconnectCount') : '重連';
+            const reconnectLabel = window.i18nManager ? window.i18nManager.t('connectionMonitor.reconnectCount') : '重新連線';
             const timesLabel = window.i18nManager ? window.i18nManager.t('connectionMonitor.times') : '次';
             this.reconnectCountDisplay.textContent = reconnectLabel + ': ' + this.reconnectCount + ' ' + timesLabel;
         }
@@ -362,18 +344,27 @@
             statsMessageCount.textContent = this.messageCount.toString();
         }
         
-        // 更新統計面板中的會話數和狀態
-        const sessionCount = document.getElementById('sessionCount');
-        const statsSessionCount = document.getElementById('statsSessionCount');
-        if (sessionCount && statsSessionCount) {
-            statsSessionCount.textContent = sessionCount.textContent;
-        }
-        
-        const sessionStatusText = document.getElementById('sessionStatusText');
-        const statsSessionStatus = document.getElementById('statsSessionStatus');
-        if (sessionStatusText && statsSessionStatus) {
-            statsSessionStatus.textContent = sessionStatusText.textContent;
-        }
+        this.updateStatusText();
+    };
+
+    /**
+     * 依目前狀態與語言重繪頂部連線狀態文字（狀態變更與切換語言都會經過 updateDisplay）
+     */
+    ConnectionMonitor.prototype.updateStatusText = function() {
+        if (!this.statusText || !this.status || !window.i18nManager) return;
+
+        const statusKeys = {
+            'connected': 'connectionMonitor.connected',
+            'connecting': 'connectionMonitor.connecting',
+            'disconnected': 'connectionMonitor.disconnected',
+            'reconnecting': 'connectionMonitor.reconnecting'
+        };
+        // 文字由這裡管；留著 data-i18n 的話，切換語言會先套上沒代入 {attempt} 的原字串
+        this.statusText.removeAttribute('data-i18n');
+        // reconnectAttempt 每次恢復連線時歸零，斷線期間等於 WebSocketManager 的重連次數
+        this.statusText.textContent = window.i18nManager.t(statusKeys[this.status] || 'connectionMonitor.unknown', {
+            attempt: this.reconnectAttempt
+        });
     };
 
     /**
@@ -390,23 +381,6 @@
             messageCount: this.messageCount,
             latencyHistory: this.latencyHistory.slice() // 複製陣列
         };
-    };
-
-    /**
-     * 重置統計
-     */
-    ConnectionMonitor.prototype.resetStats = function() {
-        this.reconnectCount = 0;
-        this.messageCount = 0;
-        this.latencyHistory = [];
-        this.currentLatency = 0;
-        this.averageLatency = 0;
-        this.connectionQuality = 'unknown';
-        
-        this.updateDisplay();
-        this.updateSignalStrength();
-        
-        console.log('🔍 連線統計已重置');
     };
 
     /**

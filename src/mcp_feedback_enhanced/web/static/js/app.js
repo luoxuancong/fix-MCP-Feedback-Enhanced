@@ -3,9 +3,8 @@
  * =================================
  *
  * 模組化重構版本，整合所有功能模組
- * 依賴模組載入順序：utils -> tab-manager -> websocket-manager -> connection-monitor ->
- *                  session-manager -> image-handler -> settings-manager -> ui-manager ->
- *                  auto-refresh-manager -> app
+ * 依賴模組載入順序：utils -> websocket-manager -> connection-monitor ->
+ *                  session-manager -> image-handler -> settings-manager -> ui-manager -> app
  */
 
 (function() {
@@ -24,7 +23,6 @@
         this.currentSessionId = null;
 
         // 模組管理器
-        this.tabManager = null;
         this.webSocketManager = null;
         this.connectionMonitor = null;
         this.sessionManager = null;
@@ -70,26 +68,16 @@
             false
         );
 
-        // 為 WebSocket 訊息處理添加防抖
-        this._debouncedHandleWebSocketMessage = window.MCPFeedback.Utils.DOM.debounce(
-            this._originalHandleWebSocketMessage.bind(this),
-            50,
-            false
-        );
-
-        // 為會話更新處理添加防抖
-        this._debouncedHandleSessionUpdated = window.MCPFeedback.Utils.DOM.debounce(
-            this._originalHandleSessionUpdated.bind(this),
-            100,
-            false
-        );
-
-        // 為狀態更新處理添加防抖
-        this._debouncedHandleStatusUpdate = window.MCPFeedback.Utils.DOM.debounce(
-            this._originalHandleStatusUpdate.bind(this),
-            100,
-            false
-        );
+        // WebSocket 訊息依類型分開防抖：只有整份快照類訊息（狀態、會話資訊）同類 50ms 內只處理最後一則；
+        // 其他類型直接處理，避免心跳回應等訊息蓋掉前一則不同類型的訊息
+        this._debouncedWebSocketHandlers = Object.create(null);
+        ['status_update', 'session_updated'].forEach(function(type) {
+            this._debouncedWebSocketHandlers[type] = window.MCPFeedback.Utils.DOM.debounce(
+                this._originalHandleWebSocketMessage.bind(this),
+                50,
+                false
+            );
+        }, this);
     };
 
     /**
@@ -207,7 +195,6 @@
 
                         // 7. 初始化 WebSocket 管理器
                         self.webSocketManager = new window.MCPFeedback.WebSocketManager({
-                            tabManager: self.tabManager,
                             connectionMonitor: self.connectionMonitor,
                             onOpen: function() {
                                 self.handleWebSocketOpen();
@@ -312,24 +299,6 @@
 
             // 取消按鈕事件 - 已移除取消按鈕，保留 ESC 快捷鍵功能
 
-            // 命令執行事件
-            const runCommandBtn = window.MCPFeedback.Utils.safeQuerySelector('#runCommandBtn');
-            if (runCommandBtn) {
-                runCommandBtn.addEventListener('click', function() {
-                    self.runCommand();
-                });
-            }
-
-            const commandInput = window.MCPFeedback.Utils.safeQuerySelector('#commandInput');
-            if (commandInput) {
-                commandInput.addEventListener('keydown', function(e) {
-                    if (e.key === 'Enter') {
-                        e.preventDefault();
-                        self.runCommand();
-                    }
-                });
-            }
-
             // 複製用戶內容按鈕
             const copyUserFeedback = window.MCPFeedback.Utils.safeQuerySelector('#copyUserFeedback');
             if (copyUserFeedback) {
@@ -366,10 +335,6 @@
                     }
                 });
             }
-
-            
-            // 自動命令設定相關事件
-            self.setupAutoCommandEvents();
 
             // 設置設定管理器的事件監聽器
             self.settingsManager.setupEventListeners();
@@ -665,21 +630,6 @@
         console.log('📨 處理 WebSocket 訊息:', data);
 
         switch (data.type) {
-            case 'command_output':
-                this.appendCommandOutput(data.output);
-                break;
-            case 'command_complete':
-                this.appendCommandOutput('\n[命令完成，退出碼: ' + data.exit_code + ']\n');
-                this.enableCommandInput();
-                break;
-            case 'command_error':
-                this.appendCommandOutput('\n[錯誤: ' + data.error + ']\n');
-                this.enableCommandInput();
-                break;
-            case 'feedback_received':
-                console.log('回饋已收到');
-                this.handleFeedbackReceived(data);
-                break;
             case 'status_update':
                 console.log('狀態更新:', data.status_info);
                 this._originalHandleStatusUpdate(data.status_info);
@@ -693,33 +643,29 @@
                 }
                 this._originalHandleSessionUpdated(data);
                 break;
-            case 'desktop_close_request':
-                console.log('🖥️ 收到桌面關閉請求');
-                this.handleDesktopCloseRequest(data);
-                break;
             case 'notification':
                 console.log('📢 收到通知:', data);
                 // 處理 FEEDBACK_SUBMITTED 通知
                 if (data.code === 'session.feedbackSubmitted' || data.code === 'FEEDBACK_SUBMITTED' || data.code === 201) {
                     console.log('✅ 回饋提交成功通知');
                     this.handleFeedbackReceived(data);
+                } else if (data.code === 'feedback.alreadySubmitted') {
+                    // 伺服器忽略了重複提交：回到已提交狀態並沿用既有提示
+                    this.uiManager.setFeedbackState(window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_SUBMITTED, this.currentSessionId);
+                    this.handleSubmitError();
                 }
                 break;
         }
     };
 
     /**
-     * 處理 WebSocket 訊息（防抖版本）
+     * 處理 WebSocket 訊息（status_update、session_updated 依類型防抖，其他類型直接處理）
      */
     FeedbackApp.prototype.handleWebSocketMessage = function(data) {
-        // 命令輸出相關的訊息不應該使用防抖，需要立即處理
-        if (data.type === 'command_output' || data.type === 'command_complete' || data.type === 'command_error') {
-            this._originalHandleWebSocketMessage(data);
-        } else if (this._debouncedHandleWebSocketMessage) {
-            // 其他訊息類型使用防抖
-            this._debouncedHandleWebSocketMessage(data);
+        const debounced = this._debouncedWebSocketHandlers && this._debouncedWebSocketHandlers[data.type];
+        if (debounced) {
+            debounced(data);
         } else {
-            // 回退到原始方法（防抖未初始化時）
             this._originalHandleWebSocketMessage(data);
         }
     };
@@ -761,12 +707,9 @@
         }
 
         // 更新 AI 摘要區域顯示「已送出反饋」狀態
-        const submittedMessage = window.i18nManager ? window.i18nManager.t('feedback.submittedWaiting') : '已送出反饋，等待下次 MCP 調用...';
+        const submittedMessage = window.i18nManager ? window.i18nManager.t('feedback.submittedWaiting') : '已送出回饋，等待下次 MCP 呼叫...';
         this.updateSummaryStatus(submittedMessage);
         
-        // 執行提交回饋後的自動命令
-        this.executeAutoCommandOnFeedbackSubmit();
-
         // 刷新會話列表以顯示最新狀態
         this.refreshSessionList();
 
@@ -787,35 +730,7 @@
     };
 
     /**
-     * 處理桌面關閉請求
-     */
-    FeedbackApp.prototype.handleDesktopCloseRequest = function(data) {
-        console.log('🖥️ 處理桌面關閉請求:', data.message);
-
-        // 顯示關閉訊息
-        const closeMessage = data.message || '正在關閉桌面應用程式...';
-        window.MCPFeedback.Utils.showMessage(closeMessage, window.MCPFeedback.Utils.CONSTANTS.MESSAGE_INFO);
-
-        // 檢查是否在 Tauri 環境中
-        if (window.__TAURI__) {
-            console.log('🖥️ 檢測到 Tauri 環境，關閉桌面視窗');
-            try {
-                // 使用 Tauri API 關閉視窗
-                window.__TAURI__.window.getCurrent().close();
-            } catch (error) {
-                console.error('關閉 Tauri 視窗失敗:', error);
-                // 備用方案：關閉瀏覽器視窗
-                window.close();
-            }
-        } else {
-            console.log('🖥️ 非 Tauri 環境，嘗試關閉瀏覽器視窗');
-            // 在瀏覽器環境中嘗試關閉視窗
-            window.close();
-        }
-    };
-
-    /**
-     * 處理會話更新（原始版本，供防抖使用）
+     * 處理會話更新（由 _originalHandleWebSocketMessage 呼叫，訊息層已防抖）
      */
     FeedbackApp.prototype._originalHandleSessionUpdated = function(data) {
         console.log('🔄 處理會話更新:', data);
@@ -831,14 +746,11 @@
                 this.audioManager.playNotification();
             }
             
-            // 執行新會話自動命令
-            this.executeAutoCommandOnNewSession();
-
             // 發送瀏覽器通知
             if (this.notificationManager && data.session_info) {
                 this.notificationManager.notifyNewSession(
                     data.session_info.session_id,
-                    data.session_info.project_directory || data.project_directory || '未知專案'
+                    data.session_info.project_directory || data.project_directory
                 );
             }
 
@@ -898,7 +810,8 @@
         }
 
         // 顯示更新通知
-        window.MCPFeedback.Utils.showMessage(data.message || '會話已更新，正在局部更新內容...', window.MCPFeedback.Utils.CONSTANTS.MESSAGE_SUCCESS);
+        const updatedMessage = window.i18nManager ? window.i18nManager.t('session.updated') : '會話已更新';
+        window.MCPFeedback.Utils.showMessage(data.message || updatedMessage, window.MCPFeedback.Utils.CONSTANTS.MESSAGE_SUCCESS);
 
         // 更新會話信息
         if (data.session_info) {
@@ -1000,19 +913,7 @@
     };
 
     /**
-     * 處理會話更新（防抖版本）
-     */
-    FeedbackApp.prototype.handleSessionUpdated = function(data) {
-        if (this._debouncedHandleSessionUpdated) {
-            this._debouncedHandleSessionUpdated(data);
-        } else {
-            // 回退到原始方法（防抖未初始化時）
-            this._originalHandleSessionUpdated(data);
-        }
-    };
-
-    /**
-     * 處理狀態更新（原始版本，供防抖使用）
+     * 處理狀態更新（由 _originalHandleWebSocketMessage 呼叫，訊息層已防抖）
      */
     FeedbackApp.prototype._originalHandleStatusUpdate = function(statusInfo) {
         console.log('📊 處理狀態更新:', statusInfo);
@@ -1051,14 +952,19 @@
         // 刷新會話列表以顯示最新狀態
         this.refreshSessionList();
 
-        // 根據服務器狀態更新消息顯示（不修改前端狀態）
+        // 重新整理後本地回饋狀態會重設成等待中：伺服器端已收過回饋就回到已提交，擋住再次送出
+        if (this.uiManager && (statusInfo.status === 'feedback_submitted' || statusInfo.status === 'completed')) {
+            this.uiManager.setFeedbackState(window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_SUBMITTED, sessionId);
+        }
+
+        // 根據服務器狀態更新消息顯示
         switch (statusInfo.status) {
             case 'feedback_submitted':
-                const submittedMessage = window.i18nManager ? window.i18nManager.t('feedback.submittedWaiting') : '已送出反饋，等待下次 MCP 調用...';
+                const submittedMessage = window.i18nManager ? window.i18nManager.t('feedback.submittedWaiting') : '已送出回饋，等待下次 MCP 呼叫...';
                 this.updateSummaryStatus(submittedMessage);
                 break;
             case 'waiting':
-                const waitingMessage = window.i18nManager ? window.i18nManager.t('feedback.waitingForUser') : '等待用戶回饋...';
+                const waitingMessage = window.i18nManager ? window.i18nManager.t('feedback.waitingForUser') : '等待使用者回饋...';
                 this.updateSummaryStatus(waitingMessage);
 
                 // 檢查並啟動自動提交（如果條件滿足）
@@ -1075,32 +981,20 @@
     };
 
     /**
-     * 處理狀態更新（防抖版本）
+     * 提交回饋；submissionMethod 是 'auto'（自動提交倒數到期）或預設的 'manual'
      */
-    FeedbackApp.prototype.handleStatusUpdate = function(statusInfo) {
-        if (this._debouncedHandleStatusUpdate) {
-            this._debouncedHandleStatusUpdate(statusInfo);
-        } else {
-            // 回退到原始方法（防抖未初始化時）
-            this._originalHandleStatusUpdate(statusInfo);
-        }
-    };
-
-    /**
-     * 提交回饋
-     */
-    FeedbackApp.prototype.submitFeedback = function() {
+    FeedbackApp.prototype.submitFeedback = function(submissionMethod) {
         console.log('📤 嘗試提交回饋...');
 
         // 檢查是否可以提交回饋
         if (!this.canSubmitFeedback()) {
             console.log('⚠️ 無法提交回饋');
-            this.handleSubmitError();
+            this.handleSubmitError(submissionMethod);
             return;
         }
 
         // 收集回饋數據並提交
-        const feedbackData = this.collectFeedbackData();
+        const feedbackData = this.collectFeedbackData(submissionMethod);
         if (!feedbackData) {
             return;
         }
@@ -1112,7 +1006,13 @@
      * 檢查是否可以提交回饋
      */
     FeedbackApp.prototype.canSubmitFeedback = function() {
-        // 簡化檢查：只檢查WebSocket連接，狀態由服務器端驗證
+        // 已提交或處理中就不再送：等待端只會讀第一次的回饋（伺服器端也會忽略重複提交）
+        const feedbackState = this.uiManager ? this.uiManager.getFeedbackState() : null;
+        if (feedbackState === window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_SUBMITTED ||
+            feedbackState === window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_PROCESSING) {
+            return false;
+        }
+
         const wsReady = this.webSocketManager && this.webSocketManager.isReady();
 
         console.log('🔍 提交檢查:', {
@@ -1126,25 +1026,25 @@
     /**
      * 處理提交錯誤
      */
-    FeedbackApp.prototype.handleSubmitError = function() {
+    FeedbackApp.prototype.handleSubmitError = function(submissionMethod) {
         const feedbackState = this.uiManager ? this.uiManager.getFeedbackState() : null;
 
         if (feedbackState === window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_SUBMITTED) {
-            const submittedWarning = window.i18nManager ? window.i18nManager.t('feedback.alreadySubmitted') : '回饋已提交，請等待下次 MCP 調用';
+            const submittedWarning = window.i18nManager ? window.i18nManager.t('feedback.alreadySubmitted') : '回饋已提交，請等待下次 MCP 呼叫';
             window.MCPFeedback.Utils.showMessage(submittedWarning, window.MCPFeedback.Utils.CONSTANTS.MESSAGE_WARNING);
         } else if (feedbackState === window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_PROCESSING) {
             const processingWarning = window.i18nManager ? window.i18nManager.t('feedback.processingFeedback') : '正在處理中，請稍候';
             window.MCPFeedback.Utils.showMessage(processingWarning, window.MCPFeedback.Utils.CONSTANTS.MESSAGE_WARNING);
         } else if (!this.webSocketManager || !this.webSocketManager.isReady()) {
             // 收集回饋數據，等待連接就緒後提交
-            const feedbackData = this.collectFeedbackData();
+            const feedbackData = this.collectFeedbackData(submissionMethod);
             if (feedbackData) {
                 this.pendingSubmission = feedbackData;
-                const connectingMessage = window.i18nManager ? window.i18nManager.t('feedback.connectingMessage') : 'WebSocket 連接中，回饋將在連接就緒後自動提交...';
+                const connectingMessage = window.i18nManager ? window.i18nManager.t('feedback.connectingMessage') : 'WebSocket 連線中，回饋將在連線就緒後自動提交...';
                 window.MCPFeedback.Utils.showMessage(connectingMessage, window.MCPFeedback.Utils.CONSTANTS.MESSAGE_INFO);
             }
         } else {
-            const invalidStateMessage = window.i18nManager ? window.i18nManager.t('feedback.invalidState') : '當前狀態不允許提交';
+            const invalidStateMessage = window.i18nManager ? window.i18nManager.t('feedback.invalidState') : '目前狀態不允許提交';
             window.MCPFeedback.Utils.showMessage(invalidStateMessage + ': ' + feedbackState, window.MCPFeedback.Utils.CONSTANTS.MESSAGE_WARNING);
         }
     };
@@ -1152,7 +1052,7 @@
     /**
      * 收集回饋數據
      */
-    FeedbackApp.prototype.collectFeedbackData = function() {
+    FeedbackApp.prototype.collectFeedbackData = function(submissionMethod) {
         // 獲取合併模式的回饋內容
         let feedback = '';
         const combinedFeedbackInput = window.MCPFeedback.Utils.safeQuerySelector('#combinedFeedbackText');
@@ -1174,7 +1074,9 @@
             settings: {
                 image_size_limit: this.imageHandler ? this.imageHandler.imageSizeLimit : 0,
                 enable_base64_detail: this.imageHandler ? this.imageHandler.enableBase64Detail : false
-            }
+            },
+            // 只記進會話歷史，不送給伺服器
+            submission_method: submissionMethod === 'auto' ? 'auto' : 'manual'
         };
     };
 
@@ -1224,12 +1126,12 @@
                 }
                 console.log('📤 回饋已發送，等待服務器確認...');
             } else {
-                throw new Error('WebSocket 發送失敗');
+                throw new Error('WebSocket 傳送失敗');
             }
 
         } catch (error) {
             console.error('❌ 發送回饋失敗:', error);
-            const sendFailedMessage = window.i18nManager ? window.i18nManager.t('feedback.sendFailed') : '發送失敗，請重試';
+            const sendFailedMessage = window.i18nManager ? window.i18nManager.t('feedback.sendFailed') : '傳送失敗，請重試';
             window.MCPFeedback.Utils.showMessage(sendFailedMessage, window.MCPFeedback.Utils.CONSTANTS.MESSAGE_ERROR);
 
             // 恢復到等待狀態
@@ -1252,8 +1154,8 @@
                 return;
             }
 
-            // 判斷提交方式
-            const submissionMethod = this.autoSubmitManager && this.autoSubmitManager.isEnabled ? 'auto' : 'manual';
+            // 提交方式看這次提交是誰觸發的；倒數計時器在跑不代表這次是自動提交
+            const submissionMethod = feedbackData.submission_method || 'manual';
 
             // 建立訊息記錄資料
             const messageData = {
@@ -1318,7 +1220,7 @@
             .then(function() {
                 console.log('✅ 內容已複製到剪貼板');
                 window.MCPFeedback.Utils.showMessage(
-                    window.i18nManager ? window.i18nManager.t('feedback.copySuccess') : '內容已複製到剪貼板',
+                    window.i18nManager ? window.i18nManager.t('feedback.copySuccess') : '內容已複製到剪貼簿',
                     window.MCPFeedback.Utils.CONSTANTS.MESSAGE_SUCCESS
                 );
             })
@@ -1334,7 +1236,7 @@
                 try {
                     document.execCommand('copy');
                     window.MCPFeedback.Utils.showMessage(
-                        window.i18nManager ? window.i18nManager.t('feedback.copySuccess') : '內容已複製到剪貼板',
+                        window.i18nManager ? window.i18nManager.t('feedback.copySuccess') : '內容已複製到剪貼簿',
                         window.MCPFeedback.Utils.CONSTANTS.MESSAGE_SUCCESS
                     );
                 } catch (error) {
@@ -1384,154 +1286,6 @@
     };
 
     /**
-     * 執行命令
-     */
-    FeedbackApp.prototype.runCommand = function() {
-        const commandInput = window.MCPFeedback.Utils.safeQuerySelector('#commandInput');
-        const command = commandInput ? commandInput.value.trim() : '';
-
-        if (!command) {
-            const emptyCommandMessage = window.i18nManager ? window.i18nManager.t('commands.emptyCommand') : '請輸入命令';
-            this.appendCommandOutput('⚠️ ' + emptyCommandMessage + '\n');
-            return;
-        }
-
-        if (!this.webSocketManager || !this.webSocketManager.isConnected) {
-            const notConnectedMessage = window.i18nManager ? window.i18nManager.t('commands.notConnected') : 'WebSocket 未連接，無法執行命令';
-            this.appendCommandOutput('❌ ' + notConnectedMessage + '\n');
-            return;
-        }
-
-        // 顯示執行的命令
-        this.appendCommandOutput('$ ' + command + '\n');
-
-        // 發送命令
-        try {
-            const success = this.webSocketManager.send({
-                type: 'run_command',
-                command: command
-            });
-
-            if (success) {
-                // 清空輸入框
-                commandInput.value = '';
-                const executingMessage = window.i18nManager ? window.i18nManager.t('commands.executing') : '正在執行...';
-                this.appendCommandOutput('[' + executingMessage + ']\n');
-            } else {
-                const sendFailedMessage = window.i18nManager ? window.i18nManager.t('commands.sendFailed') : '發送命令失敗';
-                this.appendCommandOutput('❌ ' + sendFailedMessage + '\n');
-            }
-
-        } catch (error) {
-            const sendFailedMessage = window.i18nManager ? window.i18nManager.t('commands.sendFailed') : '發送命令失敗';
-            this.appendCommandOutput('❌ ' + sendFailedMessage + ': ' + error.message + '\n');
-        }
-    };
-
-    /**
-     * 添加命令輸出
-     */
-    FeedbackApp.prototype.appendCommandOutput = function(output) {
-        const commandOutput = window.MCPFeedback.Utils.safeQuerySelector('#commandOutput');
-        if (commandOutput) {
-            // 檢查是否是空的（首次使用）
-            if (commandOutput.textContent === '' && output.startsWith('$')) {
-                // 如果是空的且輸出以 $ 開頭，添加歡迎訊息
-                const projectPathElement = window.MCPFeedback.Utils.safeQuerySelector('#projectPathDisplay');
-                const projectPath = projectPathElement ? projectPathElement.getAttribute('data-full-path') : 'unknown';
-                
-                const welcomeText = `歡迎使用互動回饋終端
-========================================
-專案目錄: ${projectPath}
-輸入命令後按 Enter 或點擊執行按鈕
-支援的命令: ls, dir, pwd, cat, type 等
-
-`;
-                commandOutput.textContent = welcomeText;
-            }
-            
-            commandOutput.textContent += output;
-            commandOutput.scrollTop = commandOutput.scrollHeight;
-        }
-    };
-
-    /**
-     * 啟用命令輸入
-     */
-    FeedbackApp.prototype.enableCommandInput = function() {
-        const commandInput = window.MCPFeedback.Utils.safeQuerySelector('#commandInput');
-        const runCommandBtn = window.MCPFeedback.Utils.safeQuerySelector('#runCommandBtn');
-
-        if (commandInput) commandInput.disabled = false;
-        if (runCommandBtn) {
-            runCommandBtn.disabled = false;
-            runCommandBtn.textContent = '▶️ 執行';
-        }
-    };
-
-    /**
-     * 執行新會話自動命令
-     */
-    FeedbackApp.prototype.executeAutoCommandOnNewSession = function() {
-        if (!this.settingsManager) return;
-        
-        const settings = this.settingsManager.currentSettings;
-        if (!settings.autoCommandEnabled || !settings.commandOnNewSession) {
-            console.log('⏩ 新會話自動命令未啟用或未設定');
-            return;
-        }
-        
-        const command = settings.commandOnNewSession.trim();
-        if (!command) return;
-        
-        console.log('🚀 執行新會話自動命令:', command);
-        this.appendCommandOutput('🆕 [自動執行] $ ' + command + '\n');
-        
-        // 使用 WebSocket 發送命令
-        if (this.webSocketManager && this.webSocketManager.isConnected) {
-            console.log('📡 WebSocket 已連接，發送命令:', command);
-            this.webSocketManager.send({
-                type: 'run_command',
-                command: command
-            });
-        } else {
-            console.error('❌ 無法執行自動命令：WebSocket 未連接');
-            this.appendCommandOutput('[錯誤] WebSocket 未連接，無法執行命令\n');
-        }
-    };
-    
-    /**
-     * 執行提交回饋後自動命令
-     */
-    FeedbackApp.prototype.executeAutoCommandOnFeedbackSubmit = function() {
-        if (!this.settingsManager) return;
-        
-        const settings = this.settingsManager.currentSettings;
-        if (!settings.autoCommandEnabled || !settings.commandOnFeedbackSubmit) {
-            console.log('⏩ 提交回饋後自動命令未啟用或未設定');
-            return;
-        }
-        
-        const command = settings.commandOnFeedbackSubmit.trim();
-        if (!command) return;
-        
-        console.log('🚀 執行提交回饋後自動命令:', command);
-        this.appendCommandOutput('✅ [自動執行] $ ' + command + '\n');
-        
-        // 使用 WebSocket 發送命令
-        if (this.webSocketManager && this.webSocketManager.isConnected) {
-            console.log('📡 WebSocket 已連接，發送命令:', command);
-            this.webSocketManager.send({
-                type: 'run_command',
-                command: command
-            });
-        } else {
-            console.error('❌ 無法執行自動命令：WebSocket 未連接');
-            this.appendCommandOutput('[錯誤] WebSocket 未連接，無法執行命令\n');
-        }
-    };
-
-    /**
      * 更新摘要狀態
      */
     FeedbackApp.prototype.updateSummaryStatus = function(message) {
@@ -1539,127 +1293,6 @@
         summaryElements.forEach(function(element) {
             element.innerHTML = '<div style="padding: 16px; background: var(--success-color); color: white; border-radius: 6px; text-align: center;">✅ ' + message + '</div>';
         });
-    };
-
-    /**
-     * 設置自動命令相關事件
-     */
-    FeedbackApp.prototype.setupAutoCommandEvents = function() {
-        const self = this;
-        
-        // 自動命令開關
-        const autoCommandEnabled = window.MCPFeedback.Utils.safeQuerySelector('#autoCommandEnabled');
-        if (autoCommandEnabled) {
-            // 載入設定
-            if (this.settingsManager) {
-                autoCommandEnabled.checked = this.settingsManager.currentSettings.autoCommandEnabled;
-                this.updateAutoCommandUI(autoCommandEnabled.checked);
-            }
-            
-            autoCommandEnabled.addEventListener('change', function() {
-                const enabled = autoCommandEnabled.checked;
-                self.updateAutoCommandUI(enabled);
-                
-                if (self.settingsManager) {
-                    self.settingsManager.saveSettings({
-                        autoCommandEnabled: enabled
-                    });
-                }
-            });
-        }
-        
-        // 新會話命令輸入
-        const commandOnNewSession = window.MCPFeedback.Utils.safeQuerySelector('#commandOnNewSession');
-        if (commandOnNewSession) {
-            // 載入設定
-            if (this.settingsManager) {
-                commandOnNewSession.value = this.settingsManager.currentSettings.commandOnNewSession || '';
-            }
-            
-            commandOnNewSession.addEventListener('change', function() {
-                if (self.settingsManager) {
-                    self.settingsManager.saveSettings({
-                        commandOnNewSession: commandOnNewSession.value
-                    });
-                }
-            });
-        }
-        
-        // 提交回饋後命令輸入
-        const commandOnFeedbackSubmit = window.MCPFeedback.Utils.safeQuerySelector('#commandOnFeedbackSubmit');
-        if (commandOnFeedbackSubmit) {
-            // 載入設定
-            if (this.settingsManager) {
-                commandOnFeedbackSubmit.value = this.settingsManager.currentSettings.commandOnFeedbackSubmit || '';
-            }
-            
-            commandOnFeedbackSubmit.addEventListener('change', function() {
-                if (self.settingsManager) {
-                    self.settingsManager.saveSettings({
-                        commandOnFeedbackSubmit: commandOnFeedbackSubmit.value
-                    });
-                }
-            });
-        }
-        
-        // 測試執行按鈕
-        const testNewSessionCommand = window.MCPFeedback.Utils.safeQuerySelector('#testNewSessionCommand');
-        if (testNewSessionCommand) {
-            testNewSessionCommand.addEventListener('click', function() {
-                const command = commandOnNewSession ? commandOnNewSession.value.trim() : '';
-                if (command) {
-                    self.testCommand(command, '🆕 [測試] ');
-                } else {
-                    window.MCPFeedback.Utils.showMessage('請先輸入命令', window.MCPFeedback.Utils.CONSTANTS.MESSAGE_WARNING);
-                }
-            });
-        }
-        
-        const testFeedbackCommand = window.MCPFeedback.Utils.safeQuerySelector('#testFeedbackCommand');
-        if (testFeedbackCommand) {
-            testFeedbackCommand.addEventListener('click', function() {
-                const command = commandOnFeedbackSubmit ? commandOnFeedbackSubmit.value.trim() : '';
-                if (command) {
-                    self.testCommand(command, '✅ [測試] ');
-                } else {
-                    window.MCPFeedback.Utils.showMessage('請先輸入命令', window.MCPFeedback.Utils.CONSTANTS.MESSAGE_WARNING);
-                }
-            });
-        }
-    };
-    
-    /**
-     * 更新自動命令 UI 狀態
-     */
-    FeedbackApp.prototype.updateAutoCommandUI = function(enabled) {
-        const autoCommandContent = window.MCPFeedback.Utils.safeQuerySelector('#autoCommandContent');
-        if (autoCommandContent) {
-            if (enabled) {
-                autoCommandContent.classList.remove('disabled');
-            } else {
-                autoCommandContent.classList.add('disabled');
-            }
-        }
-    };
-    
-    /**
-     * 測試命令執行
-     */
-    FeedbackApp.prototype.testCommand = function(command, prefix) {
-        if (!command) return;
-        
-        console.log('🧪 測試執行命令:', command);
-        this.appendCommandOutput(prefix + '$ ' + command + '\n');
-        
-        // 使用 WebSocket 發送命令
-        if (this.webSocketManager && this.webSocketManager.isConnected) {
-            this.webSocketManager.send({
-                type: 'run_command',
-                command: command
-            });
-        } else {
-            this.appendCommandOutput('❌ WebSocket 未連接\n');
-        }
     };
 
     /**
@@ -1682,6 +1315,9 @@
         console.log('🔄 局部更新頁面內容...');
 
         const self = this;
+
+        // 新會話進來時，會話管理頁的當前會話卡片也要換成伺服器上的新會話
+        this.refreshSessionList();
 
         fetch('/api/current-session')
             .then(function(response) {
@@ -1724,7 +1360,7 @@
             })
             .catch(function(error) {
                 console.error('❌ 局部更新失敗:', error);
-                const updateFailedMessage = window.i18nManager ? window.i18nManager.t('app.updateFailed') : '更新內容失敗，請手動刷新頁面以查看新的 AI 工作摘要';
+                const updateFailedMessage = window.i18nManager ? window.i18nManager.t('app.updateFailed') : '更新內容失敗，請手動重新整理頁面以查看新的 AI 工作摘要';
                 window.MCPFeedback.Utils.showMessage(updateFailedMessage, window.MCPFeedback.Utils.CONSTANTS.MESSAGE_WARNING);
             });
     };
@@ -1954,7 +1590,7 @@
                 currentPromptId: promptId,
                 settingsPromptId: autoSubmitPromptId
             });
-            this.pauseAutoSubmit('提示詞 ID 不一致');
+            this.pauseAutoSubmit('autoSubmit.promptIdMismatch', '提示詞 ID 不一致');
             return;
         }
 
@@ -1962,14 +1598,14 @@
 
         if (!prompt) {
             console.error('❌ 找不到自動提交提示詞:', promptId);
-            this.pauseAutoSubmit('找不到指定的提示詞');
+            this.pauseAutoSubmit('prompts.management.notFound', '找不到指定的提示詞');
             return;
         }
 
         // 檢查提示詞的 isAutoSubmit 狀態
         if (!prompt.isAutoSubmit) {
             console.error('❌ 提示詞不是自動提交狀態:', prompt.name);
-            this.pauseAutoSubmit('提示詞不是自動提交狀態');
+            this.pauseAutoSubmit('autoSubmit.promptNotAutoSubmit', '提示詞不是自動提交狀態');
             return;
         }
 
@@ -1986,7 +1622,7 @@
         window.MCPFeedback.Utils.showMessage(message, window.MCPFeedback.Utils.CONSTANTS.MESSAGE_INFO);
 
         // 執行提交
-        this.submitFeedback();
+        this.submitFeedback('auto');
 
         // 更新提示詞使用記錄
         this.promptManager.usePrompt(promptId);
@@ -1996,10 +1632,10 @@
     };
 
     /**
-     * 暫停自動提交功能（當檢查失敗時）
+     * 暫停自動提交功能（當檢查失敗時）；reasonKey 是原因的翻譯 key，fallback 是 i18n 未載入時的繁中原因
      */
-    FeedbackApp.prototype.pauseAutoSubmit = function(reason) {
-        console.error('⏸️ 暫停自動提交功能，原因:', reason);
+    FeedbackApp.prototype.pauseAutoSubmit = function(reasonKey, fallback) {
+        console.error('⏸️ 暫停自動提交功能，原因:', reasonKey);
 
         // 停止倒數計時器
         if (this.autoSubmitManager) {
@@ -2022,8 +1658,8 @@
 
         // 顯示錯誤訊息
         const message = window.i18nManager ?
-            window.i18nManager.t('autoSubmit.paused', '自動提交已暫停：') + reason :
-            '自動提交已暫停：' + reason;
+            window.i18nManager.t('autoSubmit.paused', { reason: window.i18nManager.t(reasonKey, fallback) }) :
+            '自動提交已暫停：' + fallback;
         window.MCPFeedback.Utils.showMessage(message, window.MCPFeedback.Utils.CONSTANTS.MESSAGE_ERROR);
     };
 
@@ -2087,12 +1723,13 @@
             // 直接設定 HTML 內容，就像提示詞按鈕一樣
             if (statusIcon) statusIcon.innerHTML = '⏰';
             if (statusText) {
-                const enabledText = window.i18nManager ?
-                    window.i18nManager.t('autoSubmit.enabled', '已啟用') :
-                    '已啟用';
-                statusText.textContent = `${enabledText} (${timeout}秒)`;
+                statusText.textContent = window.i18nManager ?
+                    window.i18nManager.t('autoSubmit.enabledWithTimeout', { seconds: timeout }) :
+                    '已啟用 (' + timeout + '秒)';
             }
             statusElement.className = 'auto-submit-status-btn enabled';
+            // 切換語言時 i18nManager 依 enabled／disabled 與這個秒數重繪狀態文字
+            statusElement.dataset.timeout = timeout;
         } else {
             // 直接設定 HTML 內容，就像提示詞按鈕一樣
             if (statusIcon) statusIcon.innerHTML = '⏸️';
@@ -2176,10 +1813,6 @@
 
         if (this.autoSubmitManager) {
             this.autoSubmitManager.stop();
-        }
-
-        if (this.tabManager) {
-            this.tabManager.cleanup();
         }
 
         if (this.webSocketManager) {
