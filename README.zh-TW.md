@@ -202,6 +202,7 @@ pip install uv
 | `MCP_WEB_HOST` | Web UI 主機綁定 | IP 位址或主機名稱 | `127.0.0.1` |
 | `MCP_WEB_PORT` | Web UI 連接埠（`0` 表示由系統分配可用連接埠，每次啟動可能不同） | `0`、`1024-65535` | `8765` |
 | `MCP_DESKTOP_MODE` | 桌面應用程式模式 | `true`/`false` | `false` |
+| `MCP_FEEDBACK_SOFT_TIMEOUT` | 單次等待視窗（秒）。到點先回傳「使用者尚未回覆」，由 AI 以「继续等待」再次呼叫，沿用同一頁面，已輸入的草稿不會遺失。應小於 MCP 客戶端的請求逾時（Cursor 約 120 秒）；`0` 或負數表示關閉 | 整數秒（小於 10 的正數以 10 計） | `100` |
 | `MCP_LANGUAGE` | 強制指定網頁介面語言（也用於回給 AI 的錯誤訊息） | `zh-TW`/`zh-CN`/`en` | 未設定 |
 
 **`MCP_WEB_HOST` 說明**：

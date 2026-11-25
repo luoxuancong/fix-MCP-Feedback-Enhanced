@@ -121,6 +121,20 @@ DEFAULT_FEEDBACK_TIMEOUT = 604800
 MIN_FEEDBACK_TIMEOUT = 60
 MAX_FEEDBACK_TIMEOUT = 604800
 
+# 软超时：单次 interactive_feedback 调用最多等待的秒数，必须小于 MCP 客户端自身的
+# 请求超时（Cursor 约 120 秒，超过后调用以 -32001 报错，AI 随之把对话当成结束）。
+# 到点后返回「用户尚未回复」，让 AI 以「继续等待」暗号再次调用；会话、页面和用户
+# 已输入的草稿保持不变。环境变量设为 0 或负数则关闭，恢复按 timeout 整段等待。
+SOFT_TIMEOUT_ENV = "MCP_FEEDBACK_SOFT_TIMEOUT"
+DEFAULT_SOFT_TIMEOUT = 100
+MIN_SOFT_TIMEOUT = 10  # 过小的窗口会让 AI 以过高频率反复调用
+
+# 接续等待暗号：AI 收到「用户尚未回复」后以它作为 summary 再次调用，
+# 服务端据此沿用仍在等待的会话，而不是新建会话刷新页面。
+CONTINUE_WAITING_SUMMARY = "继续等待"
+_CONTINUE_WAITING_ALIASES = frozenset({"继续等待", "繼續等待", "continue waiting"})
+_CONTINUE_WAITING_STRIP_CHARS = " []【】()（）\"'“”「」。."
+
 
 # 初始化 MCP 服務器
 from . import __version__
@@ -426,19 +440,75 @@ def resolve_feedback_timeout(requested: object) -> int:
     return value
 
 
-def no_response_text(reason: str) -> str:
-    """使用者沒有回應時回給 AI 的文字（#125）
+def resolve_soft_timeout() -> int | None:
+    """读取单次等待窗口（秒）；返回 None 表示关闭软超时
 
-    舊版走 ErrorHandler，回傳「操作超時／增加超時時間設置」這類一般錯誤，
-    客戶端會當成可重試的失敗再次呼叫本工具；使用者不在時就成了無限循環。
-    這裡改為明確的結束指令，讓對話能收尾。
+    未设置或无法解析时用默认值；0 或负数表示显式关闭；过小的正数提升到下限。
+
+    Returns:
+        int | None: 等待窗口秒数，None 表示按 timeout 整段等待
+    """
+    raw = os.getenv(SOFT_TIMEOUT_ENV, "").strip()
+    if not raw:
+        return DEFAULT_SOFT_TIMEOUT
+
+    try:
+        value = int(raw)
+    except ValueError:
+        debug_log(
+            f"{SOFT_TIMEOUT_ENV}={raw!r} 无法解析，改用默认 {DEFAULT_SOFT_TIMEOUT} 秒"
+        )
+        return DEFAULT_SOFT_TIMEOUT
+
+    if value <= 0:
+        return None
+
+    return max(value, MIN_SOFT_TIMEOUT)
+
+
+def is_continue_waiting(summary: object) -> bool:
+    """summary 是否为「继续等待」暗号
+
+    容忍首尾空白、括号引号、简繁体与大小写：暗号由 AI 照提示文字填写，
+    不同模型可能顺手加上引号。
+
+    Args:
+        summary: 调用方传入的摘要（来自外部 MCP 客户端，类型不可信）
+
+    Returns:
+        bool: True 表示这是对「用户尚未回复」结果的接续调用
+    """
+    if not isinstance(summary, str):
+        return False
+    return (
+        summary.strip().strip(_CONTINUE_WAITING_STRIP_CHARS).lower()
+        in _CONTINUE_WAITING_ALIASES
+    )
+
+
+def no_response_text(reason: str) -> str:
+    """用户暂时没有回复时回给 AI 的文字
+
+    这不是结束信号：用户可能还在输入，或只是暂时离开。文字要求 AI 以「继续等待」
+    暗号再次调用本工具，服务端会沿用现有会话与页面草稿。只有用户明确表示结束，
+    或用户在客户端手动停止，对话才应该结束。
+
+    Args:
+        reason: 没有拿到回馈的原因，原样带给 AI，方便事后从对话里看出发生了什么
+
+    Returns:
+        str: 给 AI 的指令文字（中英双语）
     """
     return (
-        f"使用者未回應（{reason}）。\n"
-        "請視為使用者已離開：直接結束本次任務並輸出最終總結，"
-        "不要再次呼叫 interactive_feedback 等待回饋。\n"
-        f"(No user response: {reason}. Treat the user as away — "
-        "finish the task now and do NOT call interactive_feedback again.)"
+        f"用户暂时还没有回复（{reason}）。这不是结束信号：请不要结束对话，"
+        "也不要自行输出最终总结。\n"
+        "请立即再次调用 interactive_feedback 继续等待：project_directory 与 timeout "
+        f"保持不变，summary 填「{CONTINUE_WAITING_SUMMARY}」"
+        "（页面内容和用户已输入的草稿不会受影响）。\n"
+        f"(No user reply yet: {reason}. This is NOT a stop signal — do not end the "
+        "conversation or write a final summary. Call interactive_feedback again "
+        "right away with the same project_directory and timeout and "
+        f'summary="{CONTINUE_WAITING_SUMMARY}" to keep waiting.)'
     )
 
 
@@ -447,7 +517,14 @@ def no_response_text(reason: str) -> str:
 async def interactive_feedback(
     project_directory: Annotated[str, Field(description="專案目錄路徑")] = ".",
     summary: Annotated[
-        str, Field(description="AI 工作完成的摘要說明")
+        str,
+        Field(
+            description=(
+                "AI 工作完成的摘要說明。"
+                f"收到「用户尚未回复」的结果后，填「{CONTINUE_WAITING_SUMMARY}」"
+                "可沿用当前页面继续等待。"
+            )
+        ),
     ] = "我已完成了您請求的任務。",
     timeout: Annotated[
         int,
@@ -464,14 +541,16 @@ async def interactive_feedback(
 
     USAGE RULES:
     1. During any process, task, or conversation, whether asking, replying, or completing phased tasks, you must call this tool to ask for feedback.
-    2. Unless receiving termination instructions, or this tool returns a "no user response" result, all steps must repeatedly call this tool.
+    2. Unless receiving termination instructions, all steps must repeatedly call this tool.
     3. Whenever user feedback is received, if the feedback content is not empty, you must call this tool again and adjust behavior based on the feedback content.
-    4. You can stop calling this tool, and the process is considered complete, when the user explicitly indicates "end" or "no more interaction needed", or when this tool returns a "no user response" result (the wait timed out or the user closed the feedback UI) — in that case finish the task and do NOT call this tool again.
-    5. You should summarize what have done, and provide project directory through args to let user know what you have done to provide feedback for next step.
+    4. You can stop calling this tool, and the process is considered complete, only when the user explicitly indicates "end" or "no more interaction needed".
+    5. A result saying the user has not replied yet (the wait window elapsed, or the feedback UI was closed) is NOT an end signal. Never end the conversation or write a final summary on your own: call this tool again right away with summary="继续等待" and the same project_directory and timeout, so the existing page and the user's unsent draft are kept. Do the same if the call itself fails or times out on the client side (e.g. "Request timed out").
+    6. You should summarize what have done, and provide project directory through args to let user know what you have done to provide feedback for next step.
 
     Args:
         project_directory: Project directory path for context
-        summary: Summary of AI work completed for user review
+        summary: Summary of AI work completed for user review.
+            Pass "继续等待" to keep waiting on the current page after a "user has not replied yet" result.
         timeout: Timeout in seconds for waiting user feedback.
             Clamped server-side to a usable range; see resolve_feedback_timeout.
 
@@ -497,10 +576,14 @@ async def interactive_feedback(
         effective_timeout = resolve_feedback_timeout(timeout)
         try:
             result = await launch_web_feedback_ui(
-                project_directory, summary, effective_timeout
+                project_directory,
+                summary,
+                effective_timeout,
+                resolve_soft_timeout(),
+                is_continue_waiting(summary),
             )
         except TimeoutError as e:
-            # 等待逾時或使用者關閉了介面：不是錯誤，是「沒有回饋」的正常結果。
+            # 等待窗口結束或使用者關閉了介面：不是錯誤，是「暫時沒有回饋」的正常結果。
             # 只包住等待本身——之後的存檔／圖片處理若拋 TimeoutError（OSError
             # ETIMEDOUT 亦屬此類），是真的錯誤，不能把已取得的回饋說成沒回應。
             debug_log(f"未取得使用者回饋: {e}")
@@ -552,7 +635,13 @@ async def interactive_feedback(
         return [TextContent(type="text", text=user_error_msg)]
 
 
-async def launch_web_feedback_ui(project_dir: str, summary: str, timeout: int) -> dict:
+async def launch_web_feedback_ui(
+    project_dir: str,
+    summary: str,
+    timeout: int,
+    soft_timeout: int | None = None,
+    continue_waiting: bool = False,
+) -> dict:
     """
     啟動 Web UI 收集回饋，支援自訂超時時間
 
@@ -560,13 +649,20 @@ async def launch_web_feedback_ui(project_dir: str, summary: str, timeout: int) -
         project_dir: 專案目錄路徑
         summary: AI 工作摘要
         timeout: 超時時間（秒）
+        soft_timeout: 单次等待窗口（秒），None 表示不启用软超时
+        continue_waiting: 是否为「继续等待」的接续调用，True 时沿用现有会话
 
     Returns:
         dict: 收集到的回饋資料
     """
-    debug_log(f"啟動 Web UI 介面，超時時間: {timeout} 秒")
+    debug_log(
+        f"啟動 Web UI 介面，超時時間: {timeout} 秒，"
+        f"單次等待窗口: {soft_timeout}，接續等待: {continue_waiting}"
+    )
 
-    return await web_launch(project_dir, summary, timeout)
+    return await web_launch(
+        project_dir, summary, timeout, soft_timeout, continue_waiting
+    )
 
 
 @mcp.tool()

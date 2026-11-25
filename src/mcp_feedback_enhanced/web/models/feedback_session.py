@@ -69,6 +69,15 @@ TEMP_DIR = Path.home() / ".cache" / "interactive-feedback-mcp-web"
 # （1+2+4+8+16 秒 + jitter，再 31-36 秒）會超過寬限，那種情況視同斷線收尾。
 CLIENT_DISCONNECT_GRACE_SECONDS = 75
 
+
+class SoftTimeoutError(TimeoutError):
+    """单次等待窗口结束，但会话仍然有效：资源未清理，页面与草稿都保持原样。
+
+    继承 TimeoutError，没有专门处理它的调用方仍会把它当作「暂时没有回馈」。
+    调用方可以沿用同一个会话再等一轮，不需要新建会话。
+    """
+
+
 # 訊息代碼現在從統一的常量文件導入
 # 使用 get_message_code 函數來獲取訊息代碼
 
@@ -89,6 +98,8 @@ class WebFeedbackSession:
         self.summary = summary
         self.websocket: WebSocket | None = None
         self.feedback_result: str | None = None
+        # 回馈是否已由 wait_for_feedback 交给 AI；提交发生在两次调用之间时保持 False
+        self.feedback_delivered = False
         self.images: list[dict] = []
         self.settings: dict[str, Any] = {}  # 圖片設定
         self.feedback_completed = threading.Event()
@@ -216,6 +227,24 @@ class WebFeedbackSession:
             SessionStatus.TIMEOUT,
             SessionStatus.EXPIRED,
         ]
+
+    def has_pending_feedback(self) -> bool:
+        """是否有已提交、但还没交给 AI 的回馈
+
+        提交发生在两次 interactive_feedback 调用之间时（上一轮等待刚结束、
+        下一轮还没开始），回馈会留在本会话里。下一次调用必须先取走它，
+        不能新建会话，否则回馈会连同旧会话一起丢失。
+        """
+        with self._outcome_lock:
+            return self.feedback_result is not None and not self.feedback_delivered
+
+    def is_waiting_for_feedback(self) -> bool:
+        """会话是否仍然有效且在等用户回复，即下一次调用可以沿用它"""
+        return (
+            not self._cleanup_done
+            and not self.feedback_completed.is_set()
+            and self.status in (SessionStatus.WAITING, SessionStatus.ACTIVE)
+        )
 
     def get_status_info(self) -> dict[str, Any]:
         """獲取會話狀態信息"""
@@ -441,12 +470,17 @@ class WebFeedbackSession:
             f"會話 {self.session_id} 前端斷線，{CLIENT_DISCONNECT_GRACE_SECONDS} 秒內未重連將結束等待"
         )
 
-    async def wait_for_feedback(self, timeout: int = 600) -> dict[str, Any]:
+    async def wait_for_feedback(
+        self, timeout: int = 600, *, keep_alive_on_timeout: bool = False
+    ) -> dict[str, Any]:
         """
         等待用戶回饋，包含圖片，支援超時自動清理
 
         Args:
             timeout: 超時時間（秒）
+            keep_alive_on_timeout: True 时，超时只结束这一次等待并抛出
+                SoftTimeoutError：不清理资源、不关闭页面，调用方可沿用本会话再等一轮。
+                False 时维持原行为：清理资源后抛出 TimeoutError。
 
         Returns:
             dict: 回饋結果
@@ -456,7 +490,11 @@ class WebFeedbackSession:
             # 短超時只讓 1 秒，長超時讓 5 秒；下限為 1 秒 ——
             # 舊版對 timeout<=30 用 max(timeout-1, 5)，在 timeout=1 時反而「延長」到 5 秒，
             # 與提前結束的本意相反（見 #212）。
-            margin = 5 if timeout > 30 else 1
+            # 软超时的窗口远小于 MCP 客户端自身的超时，不需要提前量。
+            if keep_alive_on_timeout:
+                margin = 0
+            else:
+                margin = 5 if timeout > 30 else 1
             actual_timeout = max(timeout - margin, 1)
             debug_log(
                 f"會話 {self.session_id} 開始等待回饋，超時時間: {actual_timeout} 秒（原始: {timeout} 秒）"
@@ -486,11 +524,22 @@ class WebFeedbackSession:
                     raise TimeoutError(self.status_message)
 
                 debug_log(f"會話 {self.session_id} 收到用戶回饋")
+                self.feedback_delivered = True
                 return {
                     "interactive_feedback": self.feedback_result or "",
                     "images": self.images,
                     "settings": self.settings,
                 }
+            if keep_alive_on_timeout:
+                # 软超时：会话、WebSocket 与页面上的草稿原样保留，等下一次调用接手。
+                # 刷新 last_activity，避免长时间等待被空闲清理误判为过期。
+                self.last_activity = time.time()
+                debug_log(
+                    f"會話 {self.session_id} 在 {actual_timeout} 秒後軟超時，保留會話"
+                )
+                raise SoftTimeoutError(
+                    f"{actual_timeout} 秒内没有收到用户回复，回馈页面仍保持开启"
+                )
             # 超時了，立即清理資源
             debug_log(
                 f"會話 {self.session_id} 在 {actual_timeout} 秒後超時，開始清理資源..."
@@ -500,6 +549,9 @@ class WebFeedbackSession:
                 f"等待使用者回饋逾時（{actual_timeout}秒），介面已自動關閉"
             )
 
+        except SoftTimeoutError:
+            # 软超时不是故障：会话要保留，不能走下面的清理
+            raise
         except Exception as e:
             # 任何異常都要確保清理資源
             debug_log(f"會話 {self.session_id} 發生異常: {e}")

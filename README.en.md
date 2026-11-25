@@ -205,6 +205,7 @@ follow mcp-feedback-enhanced instructions
 | `MCP_WEB_HOST` | Web UI host binding | IP address or hostname | `127.0.0.1` |
 | `MCP_WEB_PORT` | Web UI port (`0` lets the OS pick a free port, which can change on every start) | `0`, `1024-65535` | `8765` |
 | `MCP_DESKTOP_MODE` | Desktop application mode | `true`/`false` | `false` |
+| `MCP_FEEDBACK_SOFT_TIMEOUT` | Length of one wait window in seconds. When it elapses the call returns "user has not replied yet" and the AI calls again with the summary `继续等待`, reusing the same page so unsent drafts are kept. Keep it below the MCP client's request timeout (about 120 s in Cursor); `0` or a negative value disables it | Integer seconds (positive values below 10 are raised to 10) | `100` |
 | `MCP_LANGUAGE` | Force the Web UI language (also used for error messages returned to the AI) | `zh-TW`/`zh-CN`/`en` | Not set |
 
 **`MCP_WEB_HOST` Explanation**:

@@ -768,6 +768,9 @@
             setTimeout(function() {
                 console.log('🔄 執行局部更新頁面內容');
 
+                // 必須在任何狀態被重置之前判斷：上一輪是否已送出，決定表單要不要清空
+                const shouldClearForm = self.shouldClearFeedbackOnNewSession();
+
                 // 1. 更新會話資訊
                 if (data.session_info) {
                     self.currentSessionId = data.session_info.session_id;
@@ -777,8 +780,12 @@
                 // 2. 刷新頁面內容（AI 摘要、表單等）
                 self.refreshPageContent();
 
-                // 3. 重置表單狀態
-                self.clearFeedback();
+                // 3. 重置表單狀態：只清掉已送出的內容，使用者還沒送出的草稿（文字與圖片）保留
+                if (shouldClearForm) {
+                    self.clearFeedback();
+                } else {
+                    console.log('📝 上一輪回饋尚未送出，保留草稿');
+                }
 
                 // 4. 重置回饋狀態為等待中
                 if (self.uiManager) {
@@ -1177,6 +1184,18 @@
             console.error('❌ 記錄用戶訊息失敗:', error);
             // 不影響主要功能，只記錄錯誤
         }
+    };
+
+    /**
+     * 新會話到來時是否要清空回饋表單
+     *
+     * 上一輪回饋已送出（或正在送出）時，輸入框裡留的是已送出的內容，要清掉；
+     * 還在等待狀態表示使用者可能寫到一半，AI 重試呼叫產生的新會話不能把草稿洗掉。
+     */
+    FeedbackApp.prototype.shouldClearFeedbackOnNewSession = function() {
+        const state = this.uiManager ? this.uiManager.getFeedbackState() : null;
+        const constants = window.MCPFeedback.Utils.CONSTANTS;
+        return state === constants.FEEDBACK_SUBMITTED || state === constants.FEEDBACK_PROCESSING;
     };
 
     /**

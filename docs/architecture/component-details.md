@@ -144,7 +144,7 @@ async def interactive_feedback(
 flowchart TD
     START[AI 助手呼叫] --> VALIDATE[整理參數<br/>目錄不存在改用 cwd<br/>timeout 鉗制在 60 到 86400 秒]
     VALIDATE --> MANAGER[get_web_ui_manager]
-    MANAGER --> SESSION[create_session<br/>建立新會話]
+    MANAGER --> SESSION[create_session 建立新會話<br/>「继续等待」或有待交付回饋時沿用現有會話]
     SESSION --> LAUNCH[伺服器未啟動時 start_server]
     LAUNCH --> MODE{桌面模式?}
     MODE -->|是| DESKTOP[launch_desktop_app]
@@ -154,7 +154,7 @@ flowchart TD
     BROWSER --> WAIT
     WAIT --> RESULT{結果}
     RESULT -->|收到回饋| SAVE[save_feedback_to_file<br/>存成臨時 JSON]
-    RESULT -->|逾時或介面關閉| NORESP[回傳使用者未回應<br/>請 AI 結束任務]
+    RESULT -->|等待窗口結束或介面關閉| NORESP[回傳使用者尚未回覆<br/>請 AI 以「继续等待」再次呼叫]
     SAVE --> PROCESS[create_feedback_text<br/>process_images]
     PROCESS --> RETURN[回傳結果給 AI]
     NORESP --> RETURN
@@ -177,8 +177,8 @@ flowchart TD
     ImageContent(type="image", data="<base64>", mime_type="image/png"),  # process_images()，可選
 ]
 
-# 使用者未回應（逾時或關閉介面）
-[TextContent(type="text", text="使用者未回應（...）。請視為使用者已離開...")]  # no_response_text()
+# 使用者尚未回覆（等待窗口結束或關閉介面）：不是結束訊號
+[TextContent(type="text", text="用户暂时还没有回复（...）。这不是结束信号：请不要结束对话...")]  # no_response_text()
 
 # 錯誤回傳
 [TextContent(type="text", text=ErrorHandler.format_user_error(e, include_technical=False))]

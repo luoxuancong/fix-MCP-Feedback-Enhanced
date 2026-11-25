@@ -116,15 +116,16 @@ class TestWaitTimeoutMargin:
             session._cleanup_sync()
 
 
-class TestNoResponseTellsClientToStop:
-    """#125：沒有回饋時必須回傳明確的結束指令
+class TestNoResponseKeepsConversationAlive:
+    """没有回馈时不得让 AI 结束对话
 
-    舊版回傳 ErrorHandler 的「操作超時／增加超時時間設置」，客戶端把它當成
-    可重試的一般錯誤再次呼叫本工具，使用者不在時就形成無限循環。
+    旧版（#125）在超时后明确指令 AI「视为用户已离开、结束任务」，用户只是暂时
+    没回复，对话就被收掉。现在返回非错误的「继续等待」指令：AI 带暗号再次调用，
+    服务端沿用现有会话与页面草稿。结束对话只能由用户明确表示或在客户端手动停止。
     """
 
     @pytest.mark.asyncio
-    async def test_timeout_returns_stop_instruction(self, monkeypatch):
+    async def test_timeout_returns_continue_instruction(self, monkeypatch):
         async def fake_launch(*_args):
             raise TimeoutError("等待使用者回饋逾時（595秒），介面已自動關閉")
 
@@ -136,10 +137,13 @@ class TestNoResponseTellsClientToStop:
         result = await tool_fn(project_directory=".", summary="摘要", timeout=600)
 
         text = result[0].text
-        assert "不要再次呼叫 interactive_feedback" in text
-        assert "do NOT call interactive_feedback again" in text
+        assert "不要结束对话" in text
+        assert "NOT a stop signal" in text
+        assert server.CONTINUE_WAITING_SUMMARY in text, "必须告诉 AI 用暗号接续"
         assert "595" in text, "原因必須帶入，讓使用者事後能從對話看出發生了什麼"
-        assert "增加超時時間" not in text, "不得再建議重試"
+        assert "不要再次呼叫" not in text, "不得再叫 AI 停止调用"
+        assert "do NOT call interactive_feedback again" not in text
+        assert "增加超時時間" not in text, "不得建议调大超时"
 
     @pytest.mark.asyncio
     async def test_timeout_after_feedback_arrived_is_not_no_response(self, monkeypatch):
@@ -159,16 +163,16 @@ class TestNoResponseTellsClientToStop:
 
         result = await tool_fn(project_directory=".", summary="摘要", timeout=600)
 
-        assert "使用者未回應" not in result[0].text
+        assert "用户暂时还没有回复" not in result[0].text
 
-    def test_tool_description_allows_stopping_on_no_response(self):
-        """工具描述的 USAGE RULES 不得與回傳的結束指令互相矛盾"""
+    def test_tool_description_forbids_ending_on_no_response(self):
+        """工具描述的 USAGE RULES 不得与回传的「继续等待」指令互相矛盾"""
         doc = server.interactive_feedback.__doc__ or ""
 
-        assert "no user response" in doc, (
-            "描述必須把『使用者未回應』列為可停止呼叫的條件"
-        )
-        assert "do NOT call this tool again" in doc
+        assert "NOT an end signal" in doc, "描述必须说明未回复不是结束信号"
+        assert server.CONTINUE_WAITING_SUMMARY in doc, "描述必须写明接续暗号"
+        assert "do NOT call this tool again" not in doc
+        assert "no user response" not in doc
 
 
 class TestClientDisconnectGrace:

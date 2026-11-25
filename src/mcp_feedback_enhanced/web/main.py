@@ -1037,7 +1037,11 @@ def get_web_ui_manager() -> WebUIManager:
 
 
 async def launch_web_feedback_ui(
-    project_directory: str, summary: str, timeout: int = 600
+    project_directory: str,
+    summary: str,
+    timeout: int = 600,
+    soft_timeout: int | None = None,
+    continue_waiting: bool = False,
 ) -> dict:
     """
     啟動 Web 回饋介面並等待用戶回饋 - 重構為使用根路徑
@@ -1046,15 +1050,31 @@ async def launch_web_feedback_ui(
         project_directory: 專案目錄路徑
         summary: AI 工作摘要
         timeout: 超時時間（秒）
+        soft_timeout: 单次等待窗口（秒）。设置后，等待窗口取 min(timeout, soft_timeout)，
+            超时只结束这一次等待并抛出 SoftTimeoutError，会话与页面保持原样；
+            None 表示沿用 timeout 的旧行为（超时即清理会话）
+        continue_waiting: True 表示这是对「用户尚未回复」结果的接续调用，
+            会沿用仍在等待的会话，不新建会话、不刷新页面
 
     Returns:
         dict: 回饋結果，包含 logs、interactive_feedback 和 images
     """
     manager = get_web_ui_manager()
 
-    # 創建新會話（每次AI調用都應該創建新會話）
-    manager.create_session(project_directory, summary)
     session = manager.get_current_session()
+    resume = session is not None and (
+        # 用户在两次调用之间已提交：先交付。新建会话会把这份回馈连同旧会话一起丢掉
+        session.has_pending_feedback()
+        or (continue_waiting and session.is_waiting_for_feedback())
+    )
+
+    if not resume:
+        if continue_waiting and session is not None:
+            # 接续调用但旧会话已结束：页面沿用上一轮的真实摘要，不显示接续暗号
+            summary = session.summary
+        # 創建新會話（每次AI調用都應該創建新會話）
+        manager.create_session(project_directory, summary)
+        session = manager.get_current_session()
 
     if not session:
         raise RuntimeError("無法創建回饋會話")
@@ -1063,38 +1083,49 @@ async def launch_web_feedback_ui(
     if manager.server_thread is None or not manager.server_thread.is_alive():
         manager.start_server()
 
-    # 檢查是否為桌面模式
-    desktop_mode = os.environ.get("MCP_DESKTOP_MODE", "").lower() == "true"
-
     # 使用根路徑 URL
     feedback_url = manager.get_server_url()  # 直接使用根路徑
 
-    if desktop_mode and not await manager.launch_desktop_app(feedback_url):
-        # 桌面殼起不來（binary 缺失、被防毒隔離、glibc／Gatekeeper 擋下、隨即退出）：
-        # 本 process 改走 Web 模式。清掉環境變數是唯一的狀態來源——之後每次呼叫
-        # 都走 smart_open_browser（含活躍分頁偵測與會話更新通知），不會每次再試桌面、
-        # 再開一個新分頁。重啟 MCP server 會重新讀 IDE 設定再試桌面。
-        user_notice(f"本次改用瀏覽器介面：{feedback_url}")
-        os.environ.pop("MCP_DESKTOP_MODE", None)
-        desktop_mode = False
+    if resume:
+        # 沿用会话：页面已经在显示它。不发刷新通知（会让页面重置），也不重复开浏览器；
+        # 用户若关了页面，断线宽限到期会结束这次等待，下一次接续调用会新建会话并重新打开
+        debug_log("沿用现有会话，跳过界面开启与刷新通知")
+    else:
+        # 檢查是否為桌面模式
+        desktop_mode = os.environ.get("MCP_DESKTOP_MODE", "").lower() == "true"
 
-    # 桌面殼本身就是介面；Web 模式才智能開啟瀏覽器（含活躍分頁偵測）
-    has_active_tabs = desktop_mode or await manager.smart_open_browser(feedback_url)
+        if desktop_mode and not await manager.launch_desktop_app(feedback_url):
+            # 桌面殼起不來（binary 缺失、被防毒隔離、glibc／Gatekeeper 擋下、隨即退出）：
+            # 本 process 改走 Web 模式。清掉環境變數是唯一的狀態來源——之後每次呼叫
+            # 都走 smart_open_browser（含活躍分頁偵測與會話更新通知），不會每次再試桌面、
+            # 再開一個新分頁。重啟 MCP server 會重新讀 IDE 設定再試桌面。
+            user_notice(f"本次改用瀏覽器介面：{feedback_url}")
+            os.environ.pop("MCP_DESKTOP_MODE", None)
+            desktop_mode = False
 
-    debug_log(f"[DEBUG] 服務器地址: {feedback_url}")
+        # 桌面殼本身就是介面；Web 模式才智能開啟瀏覽器（含活躍分頁偵測）
+        has_active_tabs = desktop_mode or await manager.smart_open_browser(feedback_url)
 
-    # 如果檢測到活躍標籤頁，消息已在 smart_open_browser 中發送，無需額外處理
-    if has_active_tabs:
-        debug_log("檢測到活躍標籤頁，會話更新通知已發送")
+        debug_log(f"[DEBUG] 服務器地址: {feedback_url}")
+
+        # 如果檢測到活躍標籤頁，消息已在 smart_open_browser 中發送，無需額外處理
+        if has_active_tabs:
+            debug_log("檢測到活躍標籤頁，會話更新通知已發送")
 
     try:
-        # 等待用戶回饋，傳遞 timeout 參數
-        result = await session.wait_for_feedback(timeout)
+        # 等待用戶回饋；有軟超時就只等一個窗口，逾時後會話與頁面保持原樣
+        if soft_timeout is None:
+            result = await session.wait_for_feedback(timeout)
+        else:
+            result = await session.wait_for_feedback(
+                min(timeout, soft_timeout), keep_alive_on_timeout=True
+            )
         debug_log("收到用戶回饋")
         return result
     except TimeoutError:
         debug_log("會話超時")
-        # 資源已在 wait_for_feedback 中清理，這裡只需要記錄和重新拋出
+        # 硬超时的资源已在 wait_for_feedback 中清理；软超时（SoftTimeoutError）
+        # 会话仍然有效，这里都只需要记录和重新抛出
         raise
     except Exception as e:
         debug_log(f"會話發生錯誤: {e}")

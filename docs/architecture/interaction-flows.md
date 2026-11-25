@@ -137,7 +137,7 @@ flowchart TD
     FEEDBACK --> PROCESS[儲存回饋 JSON<br/>組合文字與圖片內容]
     PROCESS --> RETURN[回傳結果給 AI]
 
-    CLEANUP --> ERROR[回傳「使用者未回應」文字]
+    CLEANUP --> ERROR[回傳「使用者尚未回覆，請繼續等待」文字]
     ERROR --> RETURN
 
     style START fill:#e3f2fd
@@ -585,7 +585,13 @@ stateDiagram-v2
 - 收到回饋：回傳 `{"interactive_feedback", "images", "settings"}`
 - 逾時、使用者設定的會話逾時到期、或斷線寬限到期（視為關閉介面）：清理資源後拋出 `TimeoutError`
 
-`interactive_feedback` 接到 `TimeoutError` 時不當成錯誤，回傳「使用者未回應」的文字，要求 AI 結束任務、不要再次呼叫本工具。
+`interactive_feedback` 接到 `TimeoutError` 時不當成錯誤，回傳「使用者尚未回覆」的文字：這不是結束訊號，要求 AI 不要結束對話，改以 `summary="继续等待"` 再次呼叫本工具（`no_response_text()`）。
+
+**軟逾時**（環境變數 `MCP_FEEDBACK_SOFT_TIMEOUT`，預設 100 秒，`0` 或負數關閉）：MCP 客戶端自己的請求逾時（Cursor 約 120 秒）會先讓呼叫報錯，AI 常把它當成結束訊號。啟用後單次等待窗口取 `min(timeout, 軟逾時)`，到點拋出 `SoftTimeoutError`（`TimeoutError` 的子類）：
+- 不清理資源，不關閉頁面與 WebSocket，會話保持 `WAITING`，使用者在頁面上的草稿不受影響
+- AI 帶「继续等待」暗號再次呼叫時，`launch_web_feedback_ui(..., continue_waiting=True)` 沿用同一個會話，不新建會話、不送出 `session_updated`、不重複開瀏覽器
+- 沿用不成立（會話已因關閉介面或使用者設定的會話逾時而結束）時才新建會話，頁面沿用上一輪的真實摘要，不顯示暗號
+- 使用者在兩次呼叫之間提交的回饋留在會話裡（`has_pending_feedback()`），下一次呼叫不論摘要是什麼都先交付它，不再隨舊會話一起丟失
 
 ## 🎯 效能優化
 
