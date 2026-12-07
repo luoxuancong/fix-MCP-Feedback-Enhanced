@@ -16,10 +16,12 @@ import time
 from types import SimpleNamespace
 
 import pytest
+from mcp.types import ImageContent
 
 from mcp_feedback_enhanced import server
 from mcp_feedback_enhanced.web import main as web_main
 from mcp_feedback_enhanced.web.models.feedback_session import (
+    RESUME_OVERDUE_SECONDS,
     CleanupReason,
     SessionStatus,
     SoftTimeoutError,
@@ -64,7 +66,7 @@ def server_loop():
 def env(monkeypatch, tmp_path, web_ui_manager, test_project_dir):
     """不启动真实伺服器、不开浏览器、事件日志写到临时目录
 
-    「未续调」宽限缩短到 0.3 秒，免得每个用例都要等 30 秒；
+    「未续调」宽限缩短到 0.3 秒，免得每个用例都要等 5 分钟；
     软超时窗口由各用例通过 launch() 传 1 秒。
     """
     monkeypatch.delenv("MCP_DESKTOP_MODE", raising=False)
@@ -119,6 +121,10 @@ class TestResumeWatchState:
         s = WebFeedbackSession("t-watch", str(test_project_dir), "摘要")
         yield s
         s._cleanup_sync()
+
+    def test_resume_overdue_grace_defaults_to_five_minutes(self):
+        """宽限太短会把 AI 处理长命令、断线重试期间的等待误报成「未续调」"""
+        assert RESUME_OVERDUE_SECONDS == 300
 
     def test_new_session_has_no_watch(self, session):
         info = session.get_status_info()
@@ -565,6 +571,54 @@ class TestServerTexts:
         assert "继续做 B" in items[0].text
         assert "不是明确的结束指令" not in items[0].text
 
+    @pytest.mark.asyncio
+    async def test_real_feedback_ends_with_separate_end_turn_reminder(
+        self, monkeypatch
+    ):
+        """正常回馈的末尾单独附一条收尾提醒，用户原文不被污染"""
+        items = await self._call(
+            monkeypatch,
+            {"interactive_feedback": "继续做 B", "images": [], "settings": {}},
+        )
+
+        assert len(items) == 2
+        assert "继续做 B" in items[0].text
+        assert "系统提醒" not in items[0].text
+        reminder = items[-1].text
+        assert reminder == server.end_turn_reminder_text()
+        assert "非用户内容" in reminder
+        assert "再次调用 interactive_feedback" in reminder
+        assert "重新计费" in reminder
+        assert "LAST step" in reminder
+
+    @pytest.mark.asyncio
+    async def test_end_turn_reminder_comes_after_images(self, monkeypatch):
+        """带图片时提醒仍在最后：这是 AI 决定怎么收尾前最后读到的内容"""
+        image = ImageContent(type="image", data="aGk=", mimeType="image/png")
+        monkeypatch.setattr(server, "process_images", lambda _: [image])
+        items = await self._call(
+            monkeypatch,
+            {
+                "interactive_feedback": "看这张图",
+                "images": [{"name": "a.png", "size": 2, "data": b"hi"}],
+                "settings": {},
+            },
+        )
+
+        assert [item.type for item in items] == ["text", "image", "text"]
+        assert items[-1].text == server.end_turn_reminder_text()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "result", [None, {"interactive_feedback": "", "images": [], "settings": {}}]
+    )
+    async def test_no_reminder_without_real_feedback(self, monkeypatch, result):
+        """没有真实回馈时，原文字已带「再次调用」指令，不重复附加提醒"""
+        items = await self._call(monkeypatch, result)
+
+        assert len(items) == 1
+        assert "系统提醒" not in items[0].text
+
     def test_no_response_text_tells_ai_to_continue_silently(self):
         """纯等待不必向用户汇报，否则每个软超时窗口 AI 都会多写一句话"""
         text = server.no_response_text("100 秒内没有收到用户回复")
@@ -589,3 +643,10 @@ class TestServerTexts:
         doc = server.interactive_feedback.__doc__ or ""
 
         assert "no need to tell the user" in doc
+
+    def test_tool_description_warns_that_ending_without_tool_is_billed(self):
+        """工具描述每轮都在上下文里：写明只输出文字就结束会被当作新请求重新计费"""
+        doc = server.interactive_feedback.__doc__ or ""
+
+        assert "plain-text answers" in doc
+        assert "billed as a new request" in doc

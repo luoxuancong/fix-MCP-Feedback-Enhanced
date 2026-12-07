@@ -29,7 +29,7 @@ async def interactive_feedback(
 
 #### 回傳值
 MCP 內容列表：
-- 有回饋時：第一項是彙整文字回饋與圖片資訊的 `TextContent`，之後每張圖片一個 `ImageContent`
+- 有回饋時：第一項是彙整文字回饋與圖片資訊的 `TextContent`，之後每張圖片一個 `ImageContent`，最後再附一項 `TextContent` 收尾提醒（`end_turn_reminder_text()`，標明「系統提醒·非用戶內容」，要求 AI 本輪最後一步再次呼叫本工具；見 [逾時處理](interaction-flows.md#逾時處理)）
 - 等待窗口結束或使用者關閉介面：一個 `TextContent`，說明使用者尚未回覆，要求 AI 不要結束對話、改以 `summary="继续等待"` 再次呼叫本工具（見 [逾時處理](interaction-flows.md#逾時處理)）
 - 使用者送出空白回饋：`TextContent("使用者未提供任何回饋內容。")`
 

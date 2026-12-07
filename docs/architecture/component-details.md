@@ -175,6 +175,7 @@ flowchart TD
 [
     TextContent(type="text", text="=== 使用者回饋 ===\n..."),             # create_feedback_text()
     ImageContent(type="image", data="<base64>", mime_type="image/png"),  # process_images()，可選
+    TextContent(type="text", text="【系统提醒·非用户内容】..."),          # end_turn_reminder_text()，固定在最後
 ]
 
 # 使用者尚未回覆（等待窗口結束或關閉介面）：不是結束訊號

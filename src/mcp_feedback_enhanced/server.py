@@ -539,6 +539,33 @@ def empty_feedback_text() -> str:
     )
 
 
+def end_turn_reminder_text() -> str:
+    """附在正常回馈末尾、给 AI 的收尾提醒
+
+    Cursor 按请求计费：AI 只输出文字就结束回复，这一轮会终止，用户的下一条消息
+    （或积压的后台任务完成通知）会开启新一轮并重新计费。工具描述里的规则离决策点
+    太远，AI 写最终回复时容易忘，所以每次收到正常回馈都在末尾再提醒一次。
+
+    提醒单独成一项，避免被当成用户说的话；空回馈、没有回复两条路径的文字已经带有
+    「再次调用」的指令，不重复附加。
+
+    Returns:
+        str: 给 AI 的提醒文字（中英双语）
+    """
+    return (
+        "【系统提醒·非用户内容】处理完这条回馈后，本轮最后一步必须再次调用 "
+        "interactive_feedback，纯文字回答问题也一样：只输出文字就结束，这一轮会终止，"
+        "用户的下一条消息会被当作新请求重新计费。启动的后台命令必须在本轮内等完，"
+        "不要留到轮次结束再收通知。只有用户明确表示结束才可以停止调用。\n"
+        "(System reminder, not user content: after handling this feedback, your LAST "
+        "step this turn MUST be calling interactive_feedback again, even for "
+        "plain-text answers. Ending without it terminates the turn and the user's "
+        "next message is billed as a new request. Await any background commands "
+        "within this turn instead of waiting for a notification after it ends. "
+        "Stop only when the user explicitly says to end.)"
+    )
+
+
 # ===== MCP 工具定義 =====
 @mcp.tool()
 async def interactive_feedback(
@@ -573,6 +600,7 @@ async def interactive_feedback(
     4. You can stop calling this tool, and the process is considered complete, only when the user explicitly indicates "end" or "no more interaction needed".
     5. A result saying the user has not replied yet (the wait window elapsed, or the feedback UI was closed) is NOT an end signal. Never end the conversation or write a final summary on your own: call this tool again right away with summary="继续等待" and the same project_directory and timeout, so the existing page and the user's unsent draft are kept. Do the same if the call itself fails or times out on the client side (e.g. "Request timed out"). A "not replied yet" result is just waiting, so there is no need to tell the user: just call again.
     6. You should summarize what have done, and provide project directory through args to let user know what you have done to provide feedback for next step.
+    7. Every reply you write must END with a call to this tool, including plain-text answers to questions. Ending a reply without it terminates the turn, and the user's next message is billed as a new request. Await any background commands within the same turn instead of ending the reply and waiting for a notification.
 
     Args:
         project_directory: Project directory path for context
@@ -642,6 +670,11 @@ async def interactive_feedback(
         # 確保至少有一個回饋項目：空提交不是明確的結束指令，要求 AI 繼續詢問
         if not feedback_items:
             feedback_items.append(TextContent(type="text", text=empty_feedback_text()))
+        else:
+            # 真實回饋：末尾附收尾提醒，防止 AI 只輸出文字就結束這一輪而重複計費
+            feedback_items.append(
+                TextContent(type="text", text=end_turn_reminder_text())
+            )
 
         debug_log(f"回饋收集完成，共 {len(feedback_items)} 個項目")
         return feedback_items

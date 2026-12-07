@@ -73,7 +73,9 @@ CLIENT_DISCONNECT_GRACE_SECONDS = 75
 # 以「继续等待」再次调用；超过宽限仍没来，说明 AI 那边没有继续（对话已结束、调用在
 # 客户端被审批拦下、被取消等），页面据此提示用户回 Cursor 查看。只用于诊断提示，
 # 不改变会话的任何处理。
-RESUME_OVERDUE_SECONDS = 30
+# 取 5 分钟：AI 可能正在处理长命令或遇到断线重试，30 秒就提示「未续调」太早，
+# 容易让用户误以为对话已结束。
+RESUME_OVERDUE_SECONDS = 300
 
 
 class SoftTimeoutError(TimeoutError):

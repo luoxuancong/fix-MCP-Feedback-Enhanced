@@ -585,7 +585,7 @@ stateDiagram-v2
 - 收到回饋：回傳 `{"interactive_feedback", "images", "settings"}`
 - 逾時、使用者設定的會話逾時到期、斷線寬限到期（視為關閉介面），或會話被過期、記憶體壓力、手動清理叫醒而沒有回饋：清理資源後拋出 `TimeoutError`，訊息就是未取得回饋的原因（`_give_up_reason()`）。判斷依據是「有沒有回饋」而不是會話狀態：舊版只認 `TIMEOUT`，清理叫醒（`EXPIRED`／`COMPLETED`／`ERROR`）會被當成使用者提交了一份空回饋交給 AI。這依賴「提交過 ⇔ `feedback_result` 非 `None`」的約定（`has_pending_feedback()`、重複提交判斷也依賴它），所以 WebSocket 入口（`handle_websocket_message`）把 `feedback: null` 規範成空字串
 
-`interactive_feedback` 接到 `TimeoutError` 時不當成錯誤，回傳「使用者尚未回覆」的文字：這不是結束訊號，要求 AI 不要結束對話，改以 `summary="继续等待"` 再次呼叫本工具（`no_response_text()`）。這只是等待，文字同時要求 AI 無需向使用者說明、直接再次呼叫，免得每個軟逾時窗口 AI 都多寫一句話、聊天越拖越長。使用者真的提交了沒有文字也沒有圖片的回饋時，同樣不當成結束指令：`empty_feedback_text()` 要求 AI 不要結束對話，簡短說明目前進展並詢問是否還有需求後再次呼叫本工具。
+`interactive_feedback` 接到 `TimeoutError` 時不當成錯誤，回傳「使用者尚未回覆」的文字：這不是結束訊號，要求 AI 不要結束對話，改以 `summary="继续等待"` 再次呼叫本工具（`no_response_text()`）。這只是等待，文字同時要求 AI 無需向使用者說明、直接再次呼叫，免得每個軟逾時窗口 AI 都多寫一句話、聊天越拖越長。使用者真的提交了沒有文字也沒有圖片的回饋時，同樣不當成結束指令：`empty_feedback_text()` 要求 AI 不要結束對話，簡短說明目前進展並詢問是否還有需求後再次呼叫本工具。有真實回饋時，則在回傳內容最後另附一項 `end_turn_reminder_text()`（標明「系統提醒·非用戶內容」）：要求 AI 本輪最後一步必須再次呼叫本工具，純文字回答也一樣，只輸出文字就結束會終止本輪、使用者的下一條訊息會被當成新請求重新計費，後台命令也須在本輪內等完。工具描述的規則 7 是同一個意思，但離 AI 決定如何收尾的時刻太遠，所以每次收到真實回饋都在末尾再提醒一次；空回饋與沒有回覆兩條路徑的文字已含再次呼叫的指令，不重複附加。
 
 **軟逾時**（環境變數 `MCP_FEEDBACK_SOFT_TIMEOUT`，預設 100 秒，`0` 或負數關閉）：MCP 客戶端自己的請求逾時（Cursor 約 120 秒）會先讓呼叫報錯，AI 常把它當成結束訊號。啟用後單次等待窗口取 `min(timeout, 軟逾時)`，到點拋出 `SoftTimeoutError`（`TimeoutError` 的子類）：
 - 不清理資源，不關閉頁面與 WebSocket，會話保持 `WAITING`，使用者在頁面上的草稿不受影響
@@ -600,7 +600,7 @@ stateDiagram-v2
 - 會話保持不變：使用者之後提交的回饋留在會話裡，下一次呼叫接手時（`has_pending_feedback()` 或接續呼叫）先交付並撤銷標記（`clear_call_interrupted()`），頁面提示條隨之收起
 
 **軟逾時返回後沒有續調**：軟逾時是正常返回，會話與頁面保持原樣，但服務端無從得知 AI 之後有沒有按提示再次呼叫（對話可能已被結束、呼叫被審批卡片攔下、模型沒有再呼叫工具）。使用者看到的就是「沒提交回饋、對話卻自己結束了」。現在軟逾時返回時開始觀察（`_on_soft_timeout()`，同樣全程同步）：
-- `begin_resume_watch()`：`soft_timeout_count` 加一並發出新令牌，同時用 `loop.call_later(RESUME_OVERDUE_SECONDS, …)` 排定 30 秒後的檢查
+- `begin_resume_watch()`：`soft_timeout_count` 加一並發出新令牌，同時用 `loop.call_later(RESUME_OVERDUE_SECONDS, …)` 排定 300 秒（5 分鐘）後的檢查（寬限取 5 分鐘：AI 可能正在處理長命令或遇到斷線重試，30 秒就提示「未續調」太早，容易讓使用者誤以為對話已結束）
 - 寬限內 AI 接續呼叫：`end_resume_watch()` 作廢令牌，什麼都不會發生
 - 寬限到期仍沒有接續呼叫（`_on_resume_overdue()`）：必須同時滿足「仍是目前會話」「令牌有效」「會話未清理且不是終態」才標記（`mark_resume_overdue()`；回饋已提交但尚未交付的會話照樣標記）。`get_status_info()` 多帶 `resume_overdue`、`resume_overdue_at`，經 `notify_status_threadsafe()` 推送給頁面，提示條顯示「AI 暫未重新發起等待。」，並寫一行事件日誌（累計軟逾時次數、會話狀態、有無待交付回饋）。同時存在「呼叫被取消」與「未續調」時提示條以取消為準；推送若遺失，下一次心跳回應之後同樣會補發
 - AI 之後才接續呼叫：`end_resume_watch()` 撤銷標記，通知頁面收起提示條，並記一行「接續呼叫已接手會話」
