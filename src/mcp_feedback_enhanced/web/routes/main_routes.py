@@ -733,7 +733,9 @@ async def handle_websocket_message(manager: "WebUIManager", session, data: dict)
 
     if message_type == "submit_feedback":
         # 提交回饋
-        feedback = data.get("feedback", "")
+        # 外部输入：JSON null 按空回复处理。会话层以「feedback_result 非 None」表示
+        # 「已提交」，has_pending_feedback、重复提交判断、wait_for_feedback 都依赖它
+        feedback = data.get("feedback") or ""
         images = data.get("images", [])
         settings = data.get("settings", {})
         await session.submit_feedback(feedback, images, settings)
@@ -763,6 +765,19 @@ async def handle_websocket_message(manager: "WebUIManager", session, data: dict)
                         "timestamp": data.get("timestamp", 0),
                     }
                 )
+                # AI 端调用已被取消、或软超时返回后迟迟没有接续：补发一次状态，
+                # 兜底当时那次推送丢失的情况，页面最迟在一个心跳周期后得知，
+                # 不会一直误以为对话还连着
+                if (
+                    session.call_interrupted_at is not None
+                    or session.resume_overdue_at is not None
+                ):
+                    await session.websocket.send_json(
+                        {
+                            "type": "status_update",
+                            "status_info": session.get_status_info(),
+                        }
+                    )
             except Exception as e:
                 debug_log(f"發送心跳回應失敗: {e}")
 

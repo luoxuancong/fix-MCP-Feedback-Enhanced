@@ -493,6 +493,9 @@ def no_response_text(reason: str) -> str:
     暗号再次调用本工具，服务端会沿用现有会话与页面草稿。只有用户明确表示结束，
     或用户在客户端手动停止，对话才应该结束。
 
+    纯等待没有需要汇报的内容，所以同时要求 AI 不必向用户说明：否则每个软超时窗口
+    （默认 100 秒）AI 都会多写一句话，聊天越拖越长，上下文也更快被压缩。
+
     Args:
         reason: 没有拿到回馈的原因，原样带给 AI，方便事后从对话里看出发生了什么
 
@@ -504,11 +507,35 @@ def no_response_text(reason: str) -> str:
         "也不要自行输出最终总结。\n"
         "请立即再次调用 interactive_feedback 继续等待：project_directory 与 timeout "
         f"保持不变，summary 填「{CONTINUE_WAITING_SUMMARY}」"
-        "（页面内容和用户已输入的草稿不会受影响）。\n"
+        "（页面内容和用户已输入的草稿不会受影响）。"
+        "这只是等待，无需向用户说明，直接再次调用。\n"
         f"(No user reply yet: {reason}. This is NOT a stop signal — do not end the "
         "conversation or write a final summary. Call interactive_feedback again "
         "right away with the same project_directory and timeout and "
-        f'summary="{CONTINUE_WAITING_SUMMARY}" to keep waiting.)'
+        f'summary="{CONTINUE_WAITING_SUMMARY}" to keep waiting. '
+        "This is just waiting: no need to tell the user, just call it again.)"
+    )
+
+
+def empty_feedback_text() -> str:
+    """用户提交了没有文字也没有图片的回馈时回给 AI 的文字
+
+    空提交不是明确的结束指令：页面一般不允许空提交，出现它多半是误触或自动提交。
+    服务端不能替用户决定对话结束，所以要求 AI 不要结束，简短询问后再次调用。
+
+    Returns:
+        str: 给 AI 的指令文字（中英双语）
+    """
+    return (
+        "用户提交了空回馈（没有文字也没有图片）。这不是明确的结束指令：请不要结束对话，"
+        "也不要自行输出最终总结。\n"
+        "请再次调用 interactive_feedback，在 summary 里简要说明当前进展并询问用户"
+        "是否还有需求，直到用户明确表示结束。\n"
+        "(The user submitted an empty reply — no text and no image. This is NOT an "
+        "explicit end signal: do not end the conversation or write a final summary. "
+        "Call interactive_feedback again with a short summary of where things stand "
+        "and ask whether anything else is needed, until the user explicitly says to "
+        "end.)"
     )
 
 
@@ -544,7 +571,7 @@ async def interactive_feedback(
     2. Unless receiving termination instructions, all steps must repeatedly call this tool.
     3. Whenever user feedback is received, if the feedback content is not empty, you must call this tool again and adjust behavior based on the feedback content.
     4. You can stop calling this tool, and the process is considered complete, only when the user explicitly indicates "end" or "no more interaction needed".
-    5. A result saying the user has not replied yet (the wait window elapsed, or the feedback UI was closed) is NOT an end signal. Never end the conversation or write a final summary on your own: call this tool again right away with summary="继续等待" and the same project_directory and timeout, so the existing page and the user's unsent draft are kept. Do the same if the call itself fails or times out on the client side (e.g. "Request timed out").
+    5. A result saying the user has not replied yet (the wait window elapsed, or the feedback UI was closed) is NOT an end signal. Never end the conversation or write a final summary on your own: call this tool again right away with summary="继续等待" and the same project_directory and timeout, so the existing page and the user's unsent draft are kept. Do the same if the call itself fails or times out on the client side (e.g. "Request timed out"). A "not replied yet" result is just waiting, so there is no need to tell the user: just call again.
     6. You should summarize what have done, and provide project directory through args to let user know what you have done to provide feedback for next step.
 
     Args:
@@ -589,9 +616,10 @@ async def interactive_feedback(
             debug_log(f"未取得使用者回饋: {e}")
             return [TextContent(type="text", text=no_response_text(str(e)))]
 
-        # 處理取消情況
+        # 沒有取得回饋結果：正常流程不會走到這裡（逾時、介面被關閉等都以 TimeoutError
+        # 表達），出現說明內部狀態異常。不能當成使用者主動取消而讓 AI 結束對話
         if not result:
-            return [TextContent(type="text", text="使用者取消了回饋。")]
+            return [TextContent(type="text", text=no_response_text("未取得回馈结果"))]
 
         # 儲存詳細結果
         save_feedback_to_file(result)
@@ -611,11 +639,9 @@ async def interactive_feedback(
             feedback_items.extend(image_contents)
             debug_log(f"已添加 {len(image_contents)} 張圖片")
 
-        # 確保至少有一個回饋項目
+        # 確保至少有一個回饋項目：空提交不是明確的結束指令，要求 AI 繼續詢問
         if not feedback_items:
-            feedback_items.append(
-                TextContent(type="text", text="使用者未提供任何回饋內容。")
-            )
+            feedback_items.append(TextContent(type="text", text=empty_feedback_text()))
 
         debug_log(f"回饋收集完成，共 {len(feedback_items)} 個項目")
         return feedback_items

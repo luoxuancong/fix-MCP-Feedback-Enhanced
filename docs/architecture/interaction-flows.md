@@ -583,15 +583,40 @@ stateDiagram-v2
 ### 逾時處理
 `WebFeedbackSession.wait_for_feedback(timeout)` 在執行緒中等待 `feedback_completed`，實際等待時間比 `timeout` 提早一點結束（超過 30 秒提早 5 秒，否則提早 1 秒，最少 1 秒），避免與 MCP 層的逾時競爭：
 - 收到回饋：回傳 `{"interactive_feedback", "images", "settings"}`
-- 逾時、使用者設定的會話逾時到期、或斷線寬限到期（視為關閉介面）：清理資源後拋出 `TimeoutError`
+- 逾時、使用者設定的會話逾時到期、斷線寬限到期（視為關閉介面），或會話被過期、記憶體壓力、手動清理叫醒而沒有回饋：清理資源後拋出 `TimeoutError`，訊息就是未取得回饋的原因（`_give_up_reason()`）。判斷依據是「有沒有回饋」而不是會話狀態：舊版只認 `TIMEOUT`，清理叫醒（`EXPIRED`／`COMPLETED`／`ERROR`）會被當成使用者提交了一份空回饋交給 AI。這依賴「提交過 ⇔ `feedback_result` 非 `None`」的約定（`has_pending_feedback()`、重複提交判斷也依賴它），所以 WebSocket 入口（`handle_websocket_message`）把 `feedback: null` 規範成空字串
 
-`interactive_feedback` 接到 `TimeoutError` 時不當成錯誤，回傳「使用者尚未回覆」的文字：這不是結束訊號，要求 AI 不要結束對話，改以 `summary="继续等待"` 再次呼叫本工具（`no_response_text()`）。
+`interactive_feedback` 接到 `TimeoutError` 時不當成錯誤，回傳「使用者尚未回覆」的文字：這不是結束訊號，要求 AI 不要結束對話，改以 `summary="继续等待"` 再次呼叫本工具（`no_response_text()`）。這只是等待，文字同時要求 AI 無需向使用者說明、直接再次呼叫，免得每個軟逾時窗口 AI 都多寫一句話、聊天越拖越長。使用者真的提交了沒有文字也沒有圖片的回饋時，同樣不當成結束指令：`empty_feedback_text()` 要求 AI 不要結束對話，簡短說明目前進展並詢問是否還有需求後再次呼叫本工具。
 
 **軟逾時**（環境變數 `MCP_FEEDBACK_SOFT_TIMEOUT`，預設 100 秒，`0` 或負數關閉）：MCP 客戶端自己的請求逾時（Cursor 約 120 秒）會先讓呼叫報錯，AI 常把它當成結束訊號。啟用後單次等待窗口取 `min(timeout, 軟逾時)`，到點拋出 `SoftTimeoutError`（`TimeoutError` 的子類）：
 - 不清理資源，不關閉頁面與 WebSocket，會話保持 `WAITING`，使用者在頁面上的草稿不受影響
 - AI 帶「继续等待」暗號再次呼叫時，`launch_web_feedback_ui(..., continue_waiting=True)` 沿用同一個會話，不新建會話、不送出 `session_updated`、不重複開瀏覽器
 - 沿用不成立（會話已因關閉介面或使用者設定的會話逾時而結束）時才新建會話，頁面沿用上一輪的真實摘要，不顯示暗號
 - 使用者在兩次呼叫之間提交的回饋留在會話裡（`has_pending_feedback()`），下一次呼叫不論摘要是什麼都先交付它，不再隨舊會話一起丟失
+
+**呼叫被取消**：客戶端（Cursor）取消等待中的 `interactive_feedback`（使用者按了停止、與雲端的連線被重置後重試等）時，MCP SDK 會取消呼叫協程，且不會回覆這次呼叫。回饋頁面與會話本身不受影響，所以過去頁面看起來一切正常，使用者卻一直白等。現在 `launch_web_feedback_ui` 在開啟介面與等待回饋兩個階段都會捕捉 `asyncio.CancelledError`（`_on_call_cancelled()`，全程同步，因為取消範圍內的每個 `await` 都會再被取消）：
+- 給會話打上中斷標記（`mark_call_interrupted()`；已清理、終態或回饋已交付的不標記），`get_status_info()` 多帶 `call_interrupted`、`call_interrupted_at`
+- 透過 `WebUIManager.notify_status_threadsafe()` 從呼叫所在的事件循環把 `status_update` 推給伺服器執行緒裡的 WebSocket；頁面顯示提示條，說明需要回 Cursor 發一句話讓 AI 重新呼叫。推送若遺失，下一次心跳回應之後會補發一次
+- 在 `~/.cache/interactive-feedback-mcp-web/call-events.log` 追加一行事件日誌（格式與其他事件見下方「呼叫生命週期日誌」），可與 Cursor 日誌裡的斷流時間點對照
+- 會話保持不變：使用者之後提交的回饋留在會話裡，下一次呼叫接手時（`has_pending_feedback()` 或接續呼叫）先交付並撤銷標記（`clear_call_interrupted()`），頁面提示條隨之收起
+
+**軟逾時返回後沒有續調**：軟逾時是正常返回，會話與頁面保持原樣，但服務端無從得知 AI 之後有沒有按提示再次呼叫（對話可能已被結束、呼叫被審批卡片攔下、模型沒有再呼叫工具）。使用者看到的就是「沒提交回饋、對話卻自己結束了」。現在軟逾時返回時開始觀察（`_on_soft_timeout()`，同樣全程同步）：
+- `begin_resume_watch()`：`soft_timeout_count` 加一並發出新令牌，同時用 `loop.call_later(RESUME_OVERDUE_SECONDS, …)` 排定 30 秒後的檢查
+- 寬限內 AI 接續呼叫：`end_resume_watch()` 作廢令牌，什麼都不會發生
+- 寬限到期仍沒有接續呼叫（`_on_resume_overdue()`）：必須同時滿足「仍是目前會話」「令牌有效」「會話未清理且不是終態」才標記（`mark_resume_overdue()`；回饋已提交但尚未交付的會話照樣標記）。`get_status_info()` 多帶 `resume_overdue`、`resume_overdue_at`，經 `notify_status_threadsafe()` 推送給頁面，提示條顯示「AI 暫未重新發起等待。」，並寫一行事件日誌（累計軟逾時次數、會話狀態、有無待交付回饋）。同時存在「呼叫被取消」與「未續調」時提示條以取消為準；推送若遺失，下一次心跳回應之後同樣會補發
+- AI 之後才接續呼叫：`end_resume_watch()` 撤銷標記，通知頁面收起提示條，並記一行「接續呼叫已接手會話」
+- 軟逾時關閉（`MCP_FEEDBACK_SOFT_TIMEOUT=0`）時沒有這個觀察：硬逾時直接清理會話，原因由 `TimeoutError` 回給 AI
+
+**呼叫生命週期日誌**：`~/.cache/interactive-feedback-mcp-web/call-events.log`（超過 256 KB 輪轉為 `.1`；寫入失敗只記調試日誌）。每行格式為 `YYYY-MM-DD HH:MM:SS [端口/專案目錄名] 事件`。多個 Cursor 視窗各有一個 MCP 實例，卻共用這份日誌，行首的 `[端口/專案目錄名]` 用來分辨事件來自哪個視窗。記錄的事件：
+- 呼叫開始：新建會話時記一行，含單次等待窗口秒數、是否為「接續呼叫但舊會話已結束」（沿用會話的接續呼叫每個軟逾時窗口都有一次，不逐次記錄）
+- 呼叫結束：收到使用者回饋（文字字數、圖片張數，或「空回饋」）、未取得回饋（附原因，即回給 AI 的那句話）、發生異常（只記異常類型）、軟逾時返回（只記第 1 次與之後每第 10 次，免得刷屏）
+- 呼叫被取消、軟逾時返回後仍未收到接續呼叫、接續呼叫已接手會話
+
+日誌只記數量不記內容：使用者輸入的文字與圖片不會進日誌；異常訊息可能帶路徑，所以只記類型名。
+
+追查「沒有主動結束、對話卻自動結束了」時看最後幾行：
+1. 「軟逾時返回後 N 秒仍未收到接續呼叫」：問題在 AI 一側（對話被結束、呼叫被審批攔下、模型沒有再呼叫），與服務端無關
+2. 「呼叫被客戶端取消」：Cursor 取消了呼叫（使用者按停止、與雲端的連線被重置後重試）
+3. 完全沒有對應時間的新行：這次對話根本沒有呼叫過 `interactive_feedback`（模型沒呼叫、被攔截），或該視窗載入的是舊版 MCP
 
 ## 🎯 效能優化
 

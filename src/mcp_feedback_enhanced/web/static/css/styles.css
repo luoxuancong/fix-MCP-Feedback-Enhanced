@@ -350,6 +350,19 @@ pre code {
     color: #ffcdd2;
 }
 
+/* AI 端調用中斷提示條：貼在頂部資訊列下方，頁面滾動時保持可見 */
+.call-interrupted-banner {
+    position: sticky;
+    top: 32px; /* 緊湊資訊列的高度（session-management.css 的 .connection-monitor-bar.compact） */
+    z-index: 99; /* 低於資訊列的 100，避免蓋住它 */
+    margin: 0;
+    border-radius: 0;
+    line-height: 1.5;
+    /* 黏附滾動時不能透出底下的內容：在 .alert-warning 的淡橙色下墊一層不透明底色 */
+    background-color: var(--bg-primary);
+    background-image: linear-gradient(rgba(255, 152, 0, 0.1), rgba(255, 152, 0, 0.1));
+}
+
 /* 進度條 */
 .progress {
     width: 100%;

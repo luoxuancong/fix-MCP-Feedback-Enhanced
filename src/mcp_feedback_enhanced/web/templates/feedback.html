@@ -461,6 +461,16 @@
         </div>
     </div>
 
+    <!-- ===== AI 端調用中斷提示（條件顯示） =====
+         兩種原因共用本提示條（取消優先）：
+         1. Cursor 取消了本次 interactive_feedback 調用（使用者按了停止、斷流重試等）；
+         2. 軟超時返回後 AI 一直沒有重新呼叫本工具（對話已結束、呼叫被審批攔下等）。
+         頁面與已輸入的草稿都還在，但需要回 Cursor 查看或發一句話讓 AI 重新呼叫本工具 -->
+    <div id="callInterruptedBanner" class="alert alert-warning call-interrupted-banner" role="alert" style="display: none;">
+        <strong id="callInterruptedTitle" data-i18n="feedback.callInterruptedTitle">Cursor 端已中斷本次等待。</strong>
+        <span id="callInterruptedDetail" data-i18n="feedback.callInterruptedDetail"></span>
+    </div>
+
     <div class="container">
 
 

@@ -41,7 +41,13 @@
         "noContent": "沒有可複製的內容",
         "copySuccess": "內容已複製到剪貼簿",
         "copyFailed": "複製失敗",
-        "provideTextOrImage": "請提供回饋文字或上傳圖片"
+        "provideTextOrImage": "請提供回饋文字或上傳圖片",
+        "callInterruptedTitle": "Cursor 端已中斷本次等待。",
+        "callInterruptedDetail": "頁面與你已輸入的內容都還在。你可以繼續輸入並提交，內容會被保存；請回到 Cursor 發一句話（如「繼續」），AI 重新呼叫後會立即收到。",
+        "callInterruptedSubmittedDetail": "你的回覆已保存。請回到 Cursor 發一句話（如「繼續」），AI 重新呼叫後會立即收到。",
+        "resumeOverdueTitle": "AI 暫未重新發起等待。",
+        "resumeOverdueDetail": "頁面與你已輸入的內容都還在，提交的回覆會被保存。AI 上一次等待結束後一直沒有重新呼叫本工具，可能是 AI 已結束對話、在等待審批，或呼叫被攔下。請回到 Cursor 查看（可發一句話如「繼續」），AI 重新呼叫後會立即收到。",
+        "resumeOverdueSubmittedDetail": "你的回覆已保存。AI 上一次等待結束後一直沒有重新呼叫本工具，可能是 AI 已結束對話、在等待審批，或呼叫被攔下。請回到 Cursor 查看（可發一句話如「繼續」），AI 重新呼叫後會立即收到。"
     },
     "combined": {
         "summaryTitle": "📋 AI 工作摘要",

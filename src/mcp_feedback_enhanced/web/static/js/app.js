@@ -51,6 +51,11 @@
         this.isInitialized = false;
         this.pendingSubmission = null;
 
+        // AI 端的 interactive_feedback 調用是否已被 Cursor 取消（由伺服器的 status_update 帶來）
+        this.callInterrupted = false;
+        // 軟超時返回後 AI 是否一直沒有重新呼叫本工具（同樣由 status_update 帶來）
+        this.resumeOverdue = false;
+
         // 初始化防抖函數
         this.initDebounceHandlers();
 
@@ -691,6 +696,9 @@
         this.uiManager.setFeedbackState(window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_SUBMITTED);
         this.uiManager.setLastSubmissionTime(Date.now());
 
+        // 調用已中斷時提示條要改成「回覆已保存」的說法
+        this.renderCallInterruptedBanner();
+
         // 停止自動提交計時器（如果正在運行）
         if (this.autoSubmitManager && this.autoSubmitManager.isEnabled) {
             console.log('⏸️ 反饋已成功提交，停止自動提交倒數計時器');
@@ -730,6 +738,51 @@
     };
 
     /**
+     * 依 this.callInterrupted / this.resumeOverdue 顯示或隱藏「AI 端調用已中斷」提示條
+     *
+     * 兩種原因共用同一個提示條：Cursor 取消了調用（callInterrupted），或軟超時返回後
+     * AI 一直沒有重新呼叫本工具（resumeOverdue）；兩者同時出現時取消優先，因為它更確定。
+     * 已提交（回覆已存進會話）與未提交的提示語不同：前者只需回 Cursor 查看或發一句話，
+     * 後者還可以繼續輸入。伺服器沒有帶這兩個欄位（舊版）時等同未中斷，提示條保持隱藏。
+     */
+    FeedbackApp.prototype.renderCallInterruptedBanner = function() {
+        const banner = document.getElementById('callInterruptedBanner');
+        if (!banner) {
+            return;
+        }
+
+        if (!this.callInterrupted && !this.resumeOverdue) {
+            banner.style.display = 'none';
+            return;
+        }
+
+        const submitted = !!this.uiManager &&
+            this.uiManager.getFeedbackState() === window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_SUBMITTED;
+        const prefix = this.callInterrupted ? 'callInterrupted' : 'resumeOverdue';
+        const titleKey = 'feedback.' + prefix + 'Title';
+        const detailKey = 'feedback.' + prefix + (submitted ? 'SubmittedDetail' : 'Detail');
+
+        // 同步 data-i18n：切換語言時 applyTranslations 會依當前狀態重新翻譯
+        [
+            ['callInterruptedTitle', titleKey],
+            ['callInterruptedDetail', detailKey]
+        ].forEach(function(pair) {
+            const element = document.getElementById(pair[0]);
+            if (!element) {
+                return;
+            }
+            element.setAttribute('data-i18n', pair[1]);
+            if (window.i18nManager) {
+                const text = window.i18nManager.t(pair[1]);
+                if (text && text !== pair[1]) {
+                    element.textContent = text;
+                }
+            }
+        });
+        banner.style.display = '';
+    };
+
+    /**
      * 處理會話更新（由 _originalHandleWebSocketMessage 呼叫，訊息層已防抖）
      */
     FeedbackApp.prototype._originalHandleSessionUpdated = function(data) {
@@ -740,6 +793,11 @@
         // 檢查是否是新會話創建的通知
         if (data.action === 'new_session_created' || data.type === 'new_session_created') {
             console.log('🆕 檢測到新會話創建，局部更新頁面內容');
+
+            // 新會話說明 AI 已重新呼叫本工具，撤銷「調用已中斷」與「AI 未續調」提示
+            this.callInterrupted = false;
+            this.resumeOverdue = false;
+            this.renderCallInterruptedBanner();
 
             // 播放音效通知
             if (this.audioManager) {
@@ -963,6 +1021,12 @@
         if (this.uiManager && (statusInfo.status === 'feedback_submitted' || statusInfo.status === 'completed')) {
             this.uiManager.setFeedbackState(window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_SUBMITTED, sessionId);
         }
+
+        // Cursor 取消了 AI 端調用時，伺服器會帶上 call_interrupted；軟超時返回後 AI 遲遲沒有
+        // 重新呼叫時帶上 resume_overdue。舊版伺服器沒有這兩個欄位，視為未中斷
+        this.callInterrupted = statusInfo.call_interrupted === true;
+        this.resumeOverdue = statusInfo.resume_overdue === true;
+        this.renderCallInterruptedBanner();
 
         // 根據服務器狀態更新消息顯示
         switch (statusInfo.status) {

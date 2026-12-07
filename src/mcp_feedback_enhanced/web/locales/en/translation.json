@@ -41,7 +41,13 @@
         "noContent": "No content to copy",
         "copySuccess": "Content copied to clipboard",
         "copyFailed": "Failed to copy",
-        "provideTextOrImage": "Please provide feedback text or upload an image"
+        "provideTextOrImage": "Please provide feedback text or upload an image",
+        "callInterruptedTitle": "Cursor has interrupted this wait.",
+        "callInterruptedDetail": "This page and anything you have typed are still here. You can keep typing and submit; your reply will be saved. Go back to Cursor and send a short message (e.g. 'continue'), and the AI will receive it as soon as it calls this tool again.",
+        "callInterruptedSubmittedDetail": "Your reply is saved. Go back to Cursor and send a short message (e.g. 'continue'), and the AI will receive it as soon as it calls this tool again.",
+        "resumeOverdueTitle": "The AI has not resumed waiting.",
+        "resumeOverdueDetail": "This page and anything you have typed are still here, and a submitted reply will be saved. The AI has not called this tool again since its last wait ended; it may have ended the conversation, be waiting for an approval, or have had the call blocked. Go back to Cursor and check (you can send a short message such as 'continue'); the AI will receive your reply as soon as it calls this tool again.",
+        "resumeOverdueSubmittedDetail": "Your reply is saved. The AI has not called this tool again since its last wait ended; it may have ended the conversation, be waiting for an approval, or have had the call blocked. Go back to Cursor and check (you can send a short message such as 'continue'); the AI will receive your reply as soon as it calls this tool again."
     },
     "combined": {
         "summaryTitle": "📋 AI Work Summary",

@@ -69,6 +69,12 @@ TEMP_DIR = Path.home() / ".cache" / "interactive-feedback-mcp-web"
 # （1+2+4+8+16 秒 + jitter，再 31-36 秒）會超過寬限，那種情況視同斷線收尾。
 CLIENT_DISCONNECT_GRACE_SECONDS = 75
 
+# 软超时返回后，等 AI 接续调用的宽限（秒）。AI 收到「用户尚未回复」后通常几秒内就会
+# 以「继续等待」再次调用；超过宽限仍没来，说明 AI 那边没有继续（对话已结束、调用在
+# 客户端被审批拦下、被取消等），页面据此提示用户回 Cursor 查看。只用于诊断提示，
+# 不改变会话的任何处理。
+RESUME_OVERDUE_SECONDS = 30
+
 
 class SoftTimeoutError(TimeoutError):
     """单次等待窗口结束，但会话仍然有效：资源未清理，页面与草稿都保持原样。
@@ -138,6 +144,17 @@ class WebFeedbackSession:
 
         # 前端斷線後的寬限計時器；期間若重新連上就取消（#162）
         self.disconnect_timer: threading.Timer | None = None
+        # Cursor 取消了正在等待本会话的 interactive_feedback 调用（用户停止、断流
+        # 重试等）的时间戳；下一次调用接手会话时清除。页面据此提示「需要回 Cursor
+        # 发一句话」——否则页面看起来一切正常，用户会一直白等。
+        self.call_interrupted_at: float | None = None
+        # 软超时返回后「等 AI 接续调用」的观察状态：awaiting_resume_since 是这一轮返回的
+        # 时刻，resume_overdue_at 是超过宽限仍没有接续的时刻（页面据此提示用户）；
+        # 令牌每轮自增，让过期的定时检查失效；soft_timeout_count 是本会话累计的返回次数。
+        self.awaiting_resume_since: float | None = None
+        self.resume_overdue_at: float | None = None
+        self.soft_timeout_count = 0
+        self._resume_watch_token = 0
         # 序列化「回饋提交」與「放棄等待」兩種結果的決定：submit_feedback 的寫入、
         # 計時器回呼的放棄、wait_for_feedback 的讀取都在此 lock 內，避免回呼
         # 在提交寫到一半時插入，讓等待端拿到文字有了、圖片還沒的半套回饋。
@@ -246,6 +263,84 @@ class WebFeedbackSession:
             and self.status in (SessionStatus.WAITING, SessionStatus.ACTIVE)
         )
 
+    def mark_call_interrupted(self) -> bool:
+        """Cursor 取消了等待本会话的调用：标记后页面会提示用户回 Cursor 继续
+
+        只标记仍然有效的会话：已清理或进入终态（用户关了页面、会话完成）的不标记；
+        回馈已经交付的也不标记——那次调用已正常返回，不存在被取消的等待。
+        被标记的会话仍可由下一次调用接手（用户随后提交的回馈留在会话里，见
+        has_pending_feedback），所以这里只改标记，不动会话状态。
+
+        Returns:
+            是否标记成功
+        """
+        with self._outcome_lock:
+            if self._cleanup_done or self.is_terminal() or self.feedback_delivered:
+                return False
+            self.call_interrupted_at = time.time()
+            return True
+
+    def clear_call_interrupted(self) -> bool:
+        """下一次调用接手了会话：撤销中断标记
+
+        Returns:
+            此前是否存在中断标记（用于决定要不要通知页面撤销提示）
+        """
+        with self._outcome_lock:
+            was_interrupted = self.call_interrupted_at is not None
+            self.call_interrupted_at = None
+            return was_interrupted
+
+    def begin_resume_watch(self) -> int:
+        """软超时返回：开始观察 AI 是否在宽限内接续调用
+
+        Returns:
+            本轮观察的令牌；宽限到期的检查带着它回来，令牌已作废（AI 已接续、
+            或又开始了新一轮）就什么都不做
+        """
+        with self._outcome_lock:
+            self.soft_timeout_count += 1
+            self._resume_watch_token += 1
+            self.awaiting_resume_since = time.time()
+            self.resume_overdue_at = None
+            return self._resume_watch_token
+
+    def mark_resume_overdue(self, token: int) -> bool:
+        """宽限到期仍没有接续调用：打上「未续调」标记，页面据此提示用户
+
+        只标记仍然有效的会话：令牌已作废、会话已清理或进入终态（用户关了页面）的不标记。
+        回馈已提交但还没交付的会话照样标记，页面会提示「回复已保存，等 AI 重新调用」。
+
+        Returns:
+            是否标记成功
+        """
+        with self._outcome_lock:
+            if token != self._resume_watch_token or self.awaiting_resume_since is None:
+                return False
+            if self._cleanup_done or self.is_terminal():
+                return False
+            self.resume_overdue_at = time.time()
+            return True
+
+    def end_resume_watch(self) -> tuple[bool, float]:
+        """AI 的接续调用接手了会话：作废观察并撤销「未续调」标记
+
+        Returns:
+            (此前是否已打上「未续调」标记, 距上一轮软超时返回过了多少秒)；
+            前者用于决定要不要通知页面撤销提示，后者写进事件日志
+        """
+        with self._outcome_lock:
+            was_overdue = self.resume_overdue_at is not None
+            away = (
+                time.time() - self.awaiting_resume_since
+                if self.awaiting_resume_since is not None
+                else 0.0
+            )
+            self._resume_watch_token += 1
+            self.awaiting_resume_since = None
+            self.resume_overdue_at = None
+            return was_overdue, away
+
     def get_status_info(self) -> dict[str, Any]:
         """獲取會話狀態信息"""
         return {
@@ -258,6 +353,12 @@ class WebFeedbackSession:
             "project_directory": self.project_directory,
             "summary": self.summary,
             "session_id": self.session_id,
+            # 页面据此显示「Cursor 端已中断本次等待」提示条；旧版页面忽略未知字段
+            "call_interrupted": self.call_interrupted_at is not None,
+            "call_interrupted_at": self.call_interrupted_at,
+            # 软超时返回后 AI 迟迟没有重新调用：页面显示「AI 暂未重新发起等待」提示条
+            "resume_overdue": self.resume_overdue_at is not None,
+            "resume_overdue_at": self.resume_overdue_at,
         }
 
     def is_active(self) -> bool:
@@ -470,6 +571,20 @@ class WebFeedbackSession:
             f"會話 {self.session_id} 前端斷線，{CLIENT_DISCONNECT_GRACE_SECONDS} 秒內未重連將結束等待"
         )
 
+    def _give_up_reason(self) -> str:
+        """未取得回饋就結束等待的原因：原樣回給 AI，方便事後從對話裡看出發生了什麼
+
+        呼叫端必須已持有 _outcome_lock（status 與 status_message 要一致地讀）。
+        """
+        if self.status == SessionStatus.TIMEOUT:
+            # 使用者設定的超時、使用者關閉介面等，原因已寫在 status_message
+            return self.status_message
+        if self.status == SessionStatus.EXPIRED:
+            return "回饋會話已過期並被清理"
+        if self.status == SessionStatus.ERROR:
+            return "回饋會話出錯並被清理"
+        return "回饋會話已被清理"
+
     async def wait_for_feedback(
         self, timeout: int = 600, *, keep_alive_on_timeout: bool = False
     ) -> dict[str, Any]:
@@ -508,20 +623,22 @@ class WebFeedbackSession:
             completed = await loop.run_in_executor(None, wait_in_thread)
 
             if completed:
-                # 未收到回饋就被叫醒：使用者設定的超時、或使用者關閉了介面。
-                # 在 lock 內讀：提交是原子寫入，讀到 feedback_result 就是完整回饋；
-                # 回呼即使在提交後才把狀態寫成 TIMEOUT，也以回饋為準。
+                # 未收到回饋就被叫醒：使用者設定的超時、使用者關閉了介面，或會話被
+                # 過期／記憶體壓力／手動清理叫醒。在 lock 內讀：提交是原子寫入，
+                # 讀到 feedback_result 就是完整回饋；回呼即使在提交後才把狀態寫成
+                # TIMEOUT，也以回饋為準。
                 with self._outcome_lock:
-                    gave_up = (
-                        self.status == SessionStatus.TIMEOUT
-                        and self.feedback_result is None
-                    )
+                    # 只認「有沒有回饋」，不看狀態：清理叫醒時狀態是 EXPIRED／COMPLETED／
+                    # ERROR，舊版只認 TIMEOUT，會把這些情況當成使用者提交，交給 AI 一份
+                    # 空回饋，AI 無從分辨這是系統清理而不是使用者的決定
+                    gave_up = self.feedback_result is None
+                    give_up_reason = self._give_up_reason()
                 if gave_up:
                     debug_log(
-                        f"會話 {self.session_id} 未取得回饋即結束: {self.status_message}"
+                        f"會話 {self.session_id} 未取得回饋即結束: {give_up_reason}"
                     )
                     await self._cleanup_resources_on_timeout()
-                    raise TimeoutError(self.status_message)
+                    raise TimeoutError(give_up_reason)
 
                 debug_log(f"會話 {self.session_id} 收到用戶回饋")
                 self.feedback_delivered = True

@@ -20,7 +20,7 @@ from typing import Any
 
 import psutil
 import uvicorn
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, WebSocket
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -31,6 +31,7 @@ from ..debug import web_debug_log as debug_log
 from ..utils.error_handler import ErrorHandler, ErrorType
 from ..utils.memory_monitor import get_memory_monitor
 from .models import CleanupReason, SessionStatus, WebFeedbackSession
+from .models.feedback_session import RESUME_OVERDUE_SECONDS, TEMP_DIR, SoftTimeoutError
 from .routes import setup_routes
 from .utils import get_browser_opener
 from .utils.compression_config import get_compression_manager
@@ -134,6 +135,9 @@ class WebUIManager:
         self.server_thread: threading.Thread | None = None
         # 目前這次嘗試的 uvicorn 伺服器；設 should_exit 可讓伺服器執行緒結束
         self.server: uvicorn.Server | None = None
+        # uvicorn 所在线程的事件循环：WebSocket 都归它管，AI 调用（MCP 主循环）要向
+        # 页面推送时必须经它转发（见 notify_status_threadsafe）
+        self.server_loop: asyncio.AbstractEventLoop | None = None
         self.server_process = None
         self.desktop_app_instance: Any = None  # 桌面應用實例引用
 
@@ -495,6 +499,8 @@ class WebUIManager:
 
                     # 創建事件循環並啟動服務器
                     async def serve_with_async_init(server=server_instance):
+                        # 记下本线程的事件循环：AI 调用端要靠它跨线程向页面推送消息
+                        self.server_loop = asyncio.get_running_loop()
                         # 在服務器啟動的同時進行異步初始化
                         server_task = asyncio.create_task(server.serve())
                         init_task = asyncio.create_task(self._init_async_components())
@@ -745,6 +751,40 @@ class WebUIManager:
         except Exception as e:
             debug_log(f"發送刷新通知失敗: {e}")
             return False
+
+    def notify_status_threadsafe(self) -> bool:
+        """把当前会话的最新状态推给页面；可在任意线程、任意事件循环里调用，不阻塞、不抛错
+
+        WebSocket 归 uvicorn 线程的事件循环管，而 AI 调用跑在 MCP 主循环里。调用被
+        取消时当前协程处于取消状态，其中任何 await 都会立刻再被取消，所以这里只把
+        发送排进 uvicorn 的循环就返回，不等结果。
+
+        Returns:
+            是否已把发送排进队列；页面没连上或服务没起来时为 False
+        """
+        session = self.current_session
+        loop = self.server_loop
+        websocket = session.websocket if session else None
+        if session is None or websocket is None or loop is None or loop.is_closed():
+            return False
+
+        message = {"type": "status_update", "status_info": session.get_status_info()}
+
+        async def send(ws: WebSocket) -> None:
+            try:
+                await ws.send_json(message)
+            except Exception as e:
+                debug_log(f"推送狀態更新失敗: {e}")
+
+        coro = send(websocket)
+        try:
+            asyncio.run_coroutine_threadsafe(coro, loop)
+        except RuntimeError as e:
+            # 循环恰好在此刻关闭：协程没有机会运行，主动关掉以免「从未被 await」警告
+            coro.close()
+            debug_log(f"推送狀態更新失敗，事件循環已關閉: {e}")
+            return False
+        return True
 
     async def _check_active_tabs(self) -> bool:
         """檢查是否有活躍標籤頁 - 使用分層檢測機制"""
@@ -1036,6 +1076,132 @@ def get_web_ui_manager() -> WebUIManager:
     return _web_ui_manager
 
 
+# 调用事件日志：调用被取消、软超时返回后迟迟没有续调等值得事后追查的事件，以及每次
+# 调用的开始与结束原因，都追加一行带时间的记录，便于与 Cursor 日志里的断流时间点对照。
+# MCP 自己的 stderr 会不会进 Cursor 的日志面板取决于客户端，文件是确定可查的
+CALL_EVENT_LOG = TEMP_DIR / "call-events.log"
+CALL_EVENT_LOG_MAX_BYTES = 256 * 1024
+# 软超时每轮都会返回一次，逐次记录会刷屏：只记第 1 次和之后每第 10 次，
+# 累计次数在「未续调」事件里带出
+SOFT_TIMEOUT_LOG_EVERY = 10
+
+
+def _append_call_event_log(line: str) -> None:
+    """追加一行事件日志；超过上限时轮转为 .1。写失败只记调试日志，不影响主流程"""
+    try:
+        CALL_EVENT_LOG.parent.mkdir(parents=True, exist_ok=True)
+        if (
+            CALL_EVENT_LOG.exists()
+            and CALL_EVENT_LOG.stat().st_size > CALL_EVENT_LOG_MAX_BYTES
+        ):
+            CALL_EVENT_LOG.replace(CALL_EVENT_LOG.with_name("call-events.log.1"))
+        with CALL_EVENT_LOG.open("a", encoding="utf-8") as f:
+            f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {line}\n")
+    except OSError as e:
+        debug_log(f"寫入調用事件日誌失敗: {e}")
+
+
+def _log_call_event(
+    manager: WebUIManager, session: WebFeedbackSession, text: str
+) -> str:
+    """追加一行带实例标识的调用事件日志，并返回完整的一行（供同时输出到 stderr）
+
+    多个 Cursor 窗口各有一个 MCP 实例，却共用同一份日志文件：行首的
+    [端口/项目目录名] 用来区分这条事件来自哪个窗口。
+    """
+    project = Path(session.project_directory).name or session.project_directory
+    line = f"[{manager.port}/{project}] {text}"
+    _append_call_event_log(line)
+    return line
+
+
+def _on_call_cancelled(
+    manager: WebUIManager,
+    session: WebFeedbackSession,
+    waiting_since: float,
+    continue_waiting: bool,
+) -> None:
+    """interactive_feedback 调用被客户端（Cursor）取消：记日志、标记会话、尽力通知页面
+
+    取消可能来自用户点了停止、Cursor 断流后重试、客户端放弃等待等。MCP SDK 取消处理
+    函数用的是 anyio 取消范围，取消后其中每个 await 都会再次被取消，所以这里必须
+    全程同步、不 await。会话本身不动：用户随后提交的回馈留在会话里，下一次调用先交付。
+    """
+    waited = time.monotonic() - waiting_since
+    marked = session.mark_call_interrupted()
+    notified = manager.notify_status_threadsafe() if marked else False
+    pending = session.has_pending_feedback()
+    text = (
+        f"interactive_feedback 调用被客户端取消：会话 {session.session_id[:8]}，"
+        f"已等待 {waited:.0f} 秒，会话状态 {session.status.value}，"
+        f"待交付回馈 {'有' if pending else '无'}，"
+        f"接续调用 {'是' if continue_waiting else '否'}，"
+        f"页面提示 {'已推送' if notified else '未推送'}"
+    )
+    user_notice(_log_call_event(manager, session, text))
+
+
+def _on_soft_timeout(
+    manager: WebUIManager, session: WebFeedbackSession, waiting_since: float
+) -> None:
+    """软超时返回：开始观察 AI 是否按提示接续调用
+
+    软超时本身是正常返回，只在第 1 次和之后每第 10 次留一行日志。真正要追查的是
+    返回之后 AI 没有再来：宽限到期仍没有接续调用时由 _on_resume_overdue 处理。
+    全程同步（见 _on_call_cancelled 的说明）：anyio 取消范围里的 await 会被再次取消。
+    """
+    token = session.begin_resume_watch()
+    count = session.soft_timeout_count
+    if count == 1 or count % SOFT_TIMEOUT_LOG_EVERY == 0:
+        waited = time.monotonic() - waiting_since
+        _log_call_event(
+            manager,
+            session,
+            f"interactive_feedback 调用结束：软超时返回（本会话第 {count} 次），"
+            f"会话 {session.session_id[:8]}，已等待 {waited:.0f} 秒",
+        )
+    asyncio.get_running_loop().call_later(
+        RESUME_OVERDUE_SECONDS, _on_resume_overdue, manager, session, token
+    )
+
+
+def _on_resume_overdue(
+    manager: WebUIManager, session: WebFeedbackSession, token: int
+) -> None:
+    """软超时返回后宽限到期：AI 仍没有接续调用，标记会话、通知页面并记日志
+
+    这是「没提交反馈就被自动结束」最直接的证据：会话和页面都好好的，
+    AI 却没有按提示再次调用，原因在 Cursor 或模型一侧（对话已结束、调用被审批拦下等）。
+    """
+    # 会话已被新会话取代（AI 带着新摘要重新调用了）：这次观察已经没有意义
+    if manager.get_current_session() is not session:
+        return
+    if not session.mark_resume_overdue(token):
+        return
+    notified = manager.notify_status_threadsafe()
+    pending = session.has_pending_feedback()
+    user_notice(
+        _log_call_event(
+            manager,
+            session,
+            f"软超时返回后 {RESUME_OVERDUE_SECONDS} 秒仍未收到接续调用：会话 "
+            f"{session.session_id[:8]}，累计软超时 {session.soft_timeout_count} 次，"
+            f"会话状态 {session.status.value}，"
+            f"待交付回馈 {'有' if pending else '无'}，"
+            f"页面提示 {'已推送' if notified else '未推送'}",
+        )
+    )
+
+
+def _describe_feedback(result: dict) -> str:
+    """回馈的概要，只记数量不记内容：日志文件里不应留下用户输入的文字和图片"""
+    text = result.get("interactive_feedback") or ""
+    images = result.get("images") or []
+    if not text and not images:
+        return "空回馈（没有文字也没有图片）"
+    return f"文字 {len(text)} 字，图片 {len(images)} 张"
+
+
 async def launch_web_feedback_ui(
     project_directory: str,
     summary: str,
@@ -1079,6 +1245,21 @@ async def launch_web_feedback_ui(
     if not session:
         raise RuntimeError("無法創建回饋會話")
 
+    # 本次调用的起点：被取消时据此计算「已等待」时长（含启动界面的耗时）
+    waiting_since = time.monotonic()
+
+    if not resume:
+        # 沿用会话的接续调用每个软超时窗口都有一次，不逐次记录；
+        # 新会话才是一轮完整交互的开始，也是「AI 重新调用」的有效证据
+        window = timeout if soft_timeout is None else min(timeout, soft_timeout)
+        _log_call_event(
+            manager,
+            session,
+            f"interactive_feedback 调用开始：新会话 {session.session_id[:8]}，"
+            f"单次等待窗口 {window} 秒，"
+            f"接续调用 {'是（旧会话已结束，已新建会话）' if continue_waiting else '否'}",
+        )
+
     # 啟動伺服器（如果尚未啟動）
     if manager.server_thread is None or not manager.server_thread.is_alive():
         manager.start_server()
@@ -1090,21 +1271,44 @@ async def launch_web_feedback_ui(
         # 沿用会话：页面已经在显示它。不发刷新通知（会让页面重置），也不重复开浏览器；
         # 用户若关了页面，断线宽限到期会结束这次等待，下一次接续调用会新建会话并重新打开
         debug_log("沿用现有会话，跳过界面开启与刷新通知")
+        # 上一次调用被 Cursor 取消、或软超时返回后 AI 迟迟没有接续：由这次调用接手，
+        # 撤销页面上对应的提示。正常的接续调用每个软超时窗口都有一次，
+        # 只有「迟到」的那一次值得记日志
+        was_interrupted = session.clear_call_interrupted()
+        was_overdue, away = session.end_resume_watch()
+        if was_interrupted or was_overdue:
+            manager.notify_status_threadsafe()
+        if was_overdue:
+            _log_call_event(
+                manager,
+                session,
+                f"接续调用已接手会话 {session.session_id[:8]}："
+                f"距上一次调用返回已过 {away:.0f} 秒",
+            )
     else:
         # 檢查是否為桌面模式
         desktop_mode = os.environ.get("MCP_DESKTOP_MODE", "").lower() == "true"
 
-        if desktop_mode and not await manager.launch_desktop_app(feedback_url):
-            # 桌面殼起不來（binary 缺失、被防毒隔離、glibc／Gatekeeper 擋下、隨即退出）：
-            # 本 process 改走 Web 模式。清掉環境變數是唯一的狀態來源——之後每次呼叫
-            # 都走 smart_open_browser（含活躍分頁偵測與會話更新通知），不會每次再試桌面、
-            # 再開一個新分頁。重啟 MCP server 會重新讀 IDE 設定再試桌面。
-            user_notice(f"本次改用瀏覽器介面：{feedback_url}")
-            os.environ.pop("MCP_DESKTOP_MODE", None)
-            desktop_mode = False
+        try:
+            if desktop_mode and not await manager.launch_desktop_app(feedback_url):
+                # 桌面殼起不來（binary 缺失、被防毒隔離、glibc／Gatekeeper 擋下、隨即退出）：
+                # 本 process 改走 Web 模式。清掉環境變數是唯一的狀態來源——之後每次呼叫
+                # 都走 smart_open_browser（含活躍分頁偵測與會話更新通知），不會每次再試桌面、
+                # 再開一個新分頁。重啟 MCP server 會重新讀 IDE 設定再試桌面。
+                user_notice(f"本次改用瀏覽器介面：{feedback_url}")
+                os.environ.pop("MCP_DESKTOP_MODE", None)
+                desktop_mode = False
 
-        # 桌面殼本身就是介面；Web 模式才智能開啟瀏覽器（含活躍分頁偵測）
-        has_active_tabs = desktop_mode or await manager.smart_open_browser(feedback_url)
+            # 桌面殼本身就是介面；Web 模式才智能開啟瀏覽器（含活躍分頁偵測）
+            has_active_tabs = desktop_mode or await manager.smart_open_browser(
+                feedback_url
+            )
+        except asyncio.CancelledError:
+            # 开界面期间调用就被取消了：start_server 会同步阻塞约 2 秒，这期间到达的
+            # 取消通知要等事件循环走到这里的第一个 await 才生效，此时还没进入等待回馈。
+            # 处理方式与等待期间的取消一致，会话和已连接的页面保持原样
+            _on_call_cancelled(manager, session, waiting_since, continue_waiting)
+            raise
 
         debug_log(f"[DEBUG] 服務器地址: {feedback_url}")
 
@@ -1121,14 +1325,46 @@ async def launch_web_feedback_ui(
                 min(timeout, soft_timeout), keep_alive_on_timeout=True
             )
         debug_log("收到用戶回饋")
+        _log_call_event(
+            manager,
+            session,
+            f"interactive_feedback 调用结束：收到用户回馈（{_describe_feedback(result)}），"
+            f"会话 {session.session_id[:8]}，"
+            f"已等待 {time.monotonic() - waiting_since:.0f} 秒",
+        )
         return result
-    except TimeoutError:
+    except asyncio.CancelledError:
+        # 客户端取消了这次调用（用户点了停止、断流后重试等）：会话与页面保持原样，
+        # 只做标记、通知和日志，然后原样抛出让取消继续传播
+        _on_call_cancelled(manager, session, waiting_since, continue_waiting)
+        raise
+    except SoftTimeoutError:
+        # 软超时不是故障：会话与页面保持原样，开始观察 AI 会不会按提示接续调用。
+        # 必须排在 TimeoutError 之前（它是 TimeoutError 的子类）
+        debug_log("單次等待窗口結束，會話保留")
+        _on_soft_timeout(manager, session, waiting_since)
+        raise
+    except TimeoutError as e:
         debug_log("會話超時")
-        # 硬超时的资源已在 wait_for_feedback 中清理；软超时（SoftTimeoutError）
-        # 会话仍然有效，这里都只需要记录和重新抛出
+        # 硬超时、用户关了页面、用户设定的超时、会话被清理：资源已在 wait_for_feedback
+        # 中处理，这里记下原因（就是回给 AI 的那句话）后重新抛出
+        _log_call_event(
+            manager,
+            session,
+            f"interactive_feedback 调用结束：未取得回馈（{e}），"
+            f"会话 {session.session_id[:8]}，"
+            f"已等待 {time.monotonic() - waiting_since:.0f} 秒",
+        )
         raise
     except Exception as e:
         debug_log(f"會話發生錯誤: {e}")
+        # 日志只记异常类型：异常信息里可能带路径等细节，完整内容留在调试日志里
+        _log_call_event(
+            manager,
+            session,
+            f"interactive_feedback 调用结束：异常 {type(e).__name__}，"
+            f"会话 {session.session_id[:8]}",
+        )
         raise
     finally:
         # 注意：不再自動清理會話和停止服務器，保持持久性
