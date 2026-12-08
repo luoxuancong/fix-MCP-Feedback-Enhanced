@@ -12,6 +12,8 @@ TUN stack 等）之后对比前后效果。不会修改任何文件。
   - 新一轮对话：Agent Host 日志里「Selected Agent Host turn runtime」，你发消息、
     或上一轮被终止后重开时记一条，每条也扣 1 次额度。它和断线重试合计，就是
     Dashboard 里 Usage 的条数（2026-12-07 实测 15 条 = 2 次新一轮 + 13 次断线重试）
+    例外：新一轮开始 5 秒内就被服务端拒绝（invalid_argument、not_found 等非网络错误）
+    的不扣额度，会单独列出、不计入预计扣费（2026-12-08 实测 3 次，Usage 里都没有记录）
   - 握手失败：普通请求「Connect error in unary AI connect」的次数和原因，
     例如「TLS 握手前 socket 被断开」
   - 断线阶段：结合 MCP 调用事件日志（call-events.log），判断断线发生在
@@ -29,6 +31,9 @@ TUN stack 等）之后对比前后效果。不会修改任何文件。
     与 Dashboard 的 Usage 记录逐条核对过，独立中断次数和扣费条数一一对应
   - 有效观察时长按日志活跃度估算（5 分钟内有任何日志即视为 Cursor 在运行），
     已排除 Cursor 没开的时间，所以不同时段的速率可以直接比较
+  - Agent 断线的速率按「Agent 会话时长」算：从第一次 MCP 调用起、Cursor 开着的时间。
+    Agent 断线只会发生在和 agent 对话期间，Cursor 开着但没在对话的时间不该算进分母；
+    没有 MCP 记录时退回按有效观察时长算
   - 阶段判断依赖 call-events.log 里的固定文案「调用开始：新会话」和
     「调用结束：收到用户回馈」，MCP 修改这两句文案后，阶段会显示为「未知」
 """
@@ -56,6 +61,7 @@ MAX_DETAIL_ROWS = 40  # 断线明细最多显示的行数
 BAR_MAX = 40  # 按小时分布图的最长柱
 SECONDS_PER_HOUR = 3600
 SECONDS_PER_MINUTE = 60
+REJECT_WITHIN_SECONDS = 5  # 新一轮开始后这么快就报非网络错误，视为请求被服务端拒绝
 
 STREAM_DROP_MARK = "Stream ended without turnEnded"
 TURN_START_MARK = "Selected Agent Host turn runtime"  # 每开始一轮新对话记一条，重试不记
@@ -102,6 +108,7 @@ class LogData:
     mcp_instance: str | None
     mcp_candidates: Counter[str]  # 统计区间内各 MCP 实例的事件数
     phases: list[tuple[datetime, str]]  # (时间, wait/work)
+    rejected: list[tuple[datetime, str, str]]  # 被服务端拒绝的新一轮 (时间, 原因, 窗口)
 
 
 # ===== 日志读取 =====
@@ -292,6 +299,20 @@ def active_hours(buckets: list[datetime], start: datetime, end: datetime) -> flo
     return total / SECONDS_PER_HOUR
 
 
+def agent_session_hours(data: LogData, start: datetime, end: datetime) -> float:
+    """区间内 Agent 会话的暴露时长：从第一次 MCP 调用起、Cursor 开着的时间
+
+    Agent 断线只会发生在和 agent 对话期间，Cursor 开着但没在对话的时间不该算进
+    断线速率的分母。没有 MCP 记录时退回 Cursor 的有效运行时长。
+    """
+    if not data.phases:
+        return active_hours(data.buckets, start, end)
+    begin = max(start, data.phases[0][0])
+    if begin >= end:
+        return 0.0
+    return active_hours(data.buckets, begin, end)
+
+
 def phase_at(phases: list[tuple[datetime, str]], at: datetime) -> str | None:
     """某时刻所处阶段：wait / work；还没有任何 MCP 事件时返回 None"""
     phase = None
@@ -334,6 +355,44 @@ def is_network_reason(reason: str) -> bool:
     return any(hint in lowered for hint in NETWORK_HINTS)
 
 
+def split_rejected_turns(
+    drops: list[tuple[datetime, str, str]], turns: list[tuple[datetime, str]]
+) -> tuple[
+    list[tuple[datetime, str, str]],
+    list[tuple[datetime, str]],
+    list[tuple[datetime, str, str]],
+]:
+    """把「新一轮刚开始就被服务端拒绝」的记录从断线和新一轮里拆出来
+
+    新一轮开始后 REJECT_WITHIN_SECONDS 秒内、同一窗口出现非网络类错误（如
+    invalid_argument、not_found），说明请求没被受理。2026-12-08 实测这类新一轮
+    和它的报错都不扣额度，所以不计入预计扣费。
+
+    返回 (剩余的断线, 剩余的新一轮, 被拒绝的新一轮 (时间, 原因, 窗口))。
+    """
+    window = timedelta(seconds=REJECT_WITHIN_SECONDS)
+    rejected_indexes: set[int] = set()
+    kept_turns: list[tuple[datetime, str]] = []
+    rejected: list[tuple[datetime, str, str]] = []
+    for started, label in turns:
+        hits = [
+            index
+            for index, (at, reason, drop_label) in enumerate(drops)
+            if drop_label == label
+            and timedelta(0) <= at - started <= window
+            and not is_network_reason(reason)
+        ]
+        if hits:
+            rejected_indexes.update(hits)
+            rejected.append((started, drops[hits[0]][1], label))
+        else:
+            kept_turns.append((started, label))
+    kept_drops = [
+        drop for index, drop in enumerate(drops) if index not in rejected_indexes
+    ]
+    return kept_drops, kept_turns, rejected
+
+
 # ===== 输出 =====
 def shorten(text: str) -> str:
     if len(text) <= MAX_REASON_LENGTH:
@@ -369,11 +428,13 @@ def print_agent_drops(data: LogData, hours: float) -> None:
         f"网络类 {network} 条，其他 {len(drops) - network} 条"
     )
     print(
-        f"  折合扣费 {format_rate(len(starts), hours)}；同一分钟内的连续重试只计 1 次"
+        f"  折合扣费 {format_rate(len(starts), hours)}；"
+        "速率按 Agent 会话时长算，同一分钟内的连续重试只计 1 次"
     )
     if data.decisions:
         decisions = "，".join(f"{k}={v}" for k, v in data.decisions.most_common())
-        print(f"  重试决策: {decisions}")
+        note = "（THROW 里含被服务端拒绝的新一轮）" if data.rejected else ""
+        print(f"  重试决策: {decisions}{note}")
 
     gaps = [
         (later - earlier).total_seconds() / SECONDS_PER_MINUTE
@@ -413,6 +474,21 @@ def print_turns(data: LogData, hours: float) -> None:
         f"  预计扣费合计 {len(data.turns) + retries} 次"
         f"（新一轮对话 {len(data.turns)} + 断线重试 {retries}），可和 Usage 条数核对"
     )
+
+
+def print_rejected(data: LogData) -> None:
+    if not data.rejected:
+        return
+    print(
+        f"\n[被服务端拒绝的新一轮]（新一轮开始 {REJECT_WITHIN_SECONDS} 秒内就报"
+        "非网络错误，请求没被受理；实测不扣费，已从预计扣费里剔除）"
+    )
+    print(f"  合计 {len(data.rejected)} 次")
+    print("  明细（时间 / 窗口 / 原因）:")
+    for at, reason, label in data.rejected[:MAX_DETAIL_ROWS]:
+        print(f"    {at:%H:%M:%S}  {label}  {shorten(reason)}")
+    if len(data.rejected) > MAX_DETAIL_ROWS:
+        print(f"    …… 其余 {len(data.rejected) - MAX_DETAIL_ROWS} 条省略")
 
 
 def print_hourly(failures: list[tuple[datetime, str]]) -> None:
@@ -472,9 +548,11 @@ def print_compare(
     periods = (("改动前", start, compare), ("改动后", compare, end))
     headers: list[str] = []
     columns: list[list[str]] = []
-    short_periods: list[str] = []
+    short_cursor: list[str] = []  # 有效观察时长不足的时段
+    short_agent: list[str] = []  # Agent 会话时长不足的时段
     for name, begin, finish in periods:
         hours = active_hours(data.buckets, begin, finish)
+        session = agent_session_hours(data, begin, finish)
         drops = len(
             interruption_starts([at for at, _, _ in data.drops if begin <= at < finish])
         )
@@ -485,17 +563,21 @@ def print_compare(
         columns.append(
             [
                 f"{hours:.1f} 小时",
-                format_rate(drops, hours),
+                f"{session:.1f} 小时",
+                format_rate(drops, session),
                 format_rate(turns, hours),
                 format_rate(len(failed), hours),
                 format_rate(tls, hours),
             ]
         )
         if hours < MIN_RELIABLE_HOURS:
-            short_periods.append(name)
+            short_cursor.append(name)
+        if session < MIN_RELIABLE_HOURS:
+            short_agent.append(name)
 
     labels = [
         "有效观察时长",
+        "Agent 会话时长",
         "Agent 断线（折合扣费）",
         "新一轮对话（扣费）",
         "握手失败（全部原因）",
@@ -507,11 +589,16 @@ def print_compare(
     for index, label in enumerate(labels):
         cells = "".join(pad(column[index], column_width) for column in columns)
         print(pad(label, label_width) + cells)
-    if short_periods:
-        names = "、".join(short_periods)
-        print(
-            f"  提示：{names}的有效观察时长不足 {MIN_RELIABLE_HOURS:.0f} 小时，仅供参考"
-        )
+    for label, short in (
+        ("有效观察时长", short_cursor),
+        ("Agent 会话时长", short_agent),
+    ):
+        if short:
+            names = "、".join(short)
+            print(
+                f"  提示：{names}的「{label}」不足 {MIN_RELIABLE_HOURS:.0f} 小时，"
+                "相关速率仅供参考"
+            )
 
 
 # ===== 入口 =====
@@ -590,16 +677,27 @@ def main() -> None:
     agent_files = iter_log_files(args.logs_dir, day, AGENT_LOG_PATTERN)
     structured_files = iter_log_files(args.logs_dir, day, STRUCTURED_LOG_PATTERN)
     drops, turns, decisions = collect_agent_events(agent_files, start, end)
+    # 新一轮刚开始就被服务端拒绝的不扣额度，从断线和新一轮里单独拆出来
+    drops, turns, rejected = split_rejected_turns(drops, turns)
     failures, buckets = scan_structured_logs(structured_files, start, end)
     # 阶段事件从统计日零点开始取，这样 --since 的起点也能知道所处阶段
     instance, candidates, phases = load_phase_events(
         args.mcp_log, args.project, day, end
     )
     data = LogData(
-        drops, turns, decisions, failures, buckets, instance, candidates, phases
+        drops,
+        turns,
+        decisions,
+        failures,
+        buckets,
+        instance,
+        candidates,
+        phases,
+        rejected,
     )
 
     hours = active_hours(buckets, start, end)
+    session = agent_session_hours(data, start, end)
     # 统计整天时结束点是次日零点，带上日期，避免显示成 00:00:00 被误解
     end_format = "%Y-%m-%d %H:%M:%S" if end.date() != start.date() else "%H:%M:%S"
     print(f"Cursor 断线统计  {start:%Y-%m-%d %H:%M:%S} ~ {end.strftime(end_format)}")
@@ -621,9 +719,19 @@ def main() -> None:
         print(
             f"  提示：观察时长不足 {MIN_RELIABLE_HOURS:.0f} 小时，速率波动大，仅供参考"
         )
+    print(
+        f"Agent 会话时长: {session:.1f} 小时"
+        "（从第一次 MCP 调用起、Cursor 开着的时间，Agent 断线速率按它计算）"
+    )
+    if session < MIN_RELIABLE_HOURS:
+        print(
+            f"  提示：会话时长不足 {MIN_RELIABLE_HOURS:.0f} 小时，"
+            "Agent 断线速率波动大，仅供参考"
+        )
 
-    print_agent_drops(data, hours)
+    print_agent_drops(data, session)
     print_turns(data, hours)
+    print_rejected(data)
     print_failures(data, hours)
     print_phase_summary(data, start, end)
     if compare is not None:
