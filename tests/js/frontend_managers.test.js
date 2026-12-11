@@ -4,6 +4,7 @@
  * 直接載入真正的模組檔案，在沒有瀏覽器的環境下執行：計時器、DOM 都換成假的，
  * 所以能驗證倒數、撤回恢復、重新整理後恢復、輪詢、渲染安全等邏輯，
  * 並且能發現「模組載入就拋錯」這類語法檢查看不出來的問題。
+ * 另外也載入 app.js，覆蓋自動提交倒數（autoSubmitManager）的啟動與重置規則。
  *
  * 執行：node --test tests/js
  */
@@ -977,4 +978,180 @@ test('糾正 DOM：頁面缺少元素時回傳 null（舊模板不啟用功能�
     const { createInterruptView } = load('interrupt-manager.js');
 
     assert.equal(createInterruptView(new FakeDocument([])), null);
+});
+
+// ---------------------------------------------------------------- 自動提交倒數（app.js）
+
+/**
+ * 載入真正的 time-utils.js 與 app.js（同一個沙箱；倒數用全域的 setInterval，所以注入假計時器），
+ * 再建出只帶自動提交相關依賴的 FeedbackApp。用 Object.create 繞過建構函式：
+ * 它會初始化一大堆與倒數無關的模組
+ */
+function makeAutoSubmitApp(settingOverrides = {}) {
+    const timers = new FakeTimers();
+    const sandbox = {
+        console: { log() {}, warn() {}, error() {} },
+        setInterval: timers.setInterval,
+        clearInterval: timers.clearInterval,
+    };
+    sandbox.window = sandbox;
+    vm.createContext(sandbox);
+    for (const file of ['utils/time-utils.js', '../app.js']) {
+        const filename = path.join(MODULES, file);
+        vm.runInContext(fs.readFileSync(filename, 'utf8'), sandbox, { filename });
+    }
+    sandbox.MCPFeedback.Utils.CONSTANTS = CONSTANTS;
+
+    const settings = {
+        autoSubmitEnabled: true,
+        autoSubmitPromptId: 'p1',
+        autoSubmitTimeout: 120,
+        ...settingOverrides,
+    };
+    const ui = { state: WAITING };
+    const calls = { submitted: 0 };
+
+    const app = Object.create(sandbox.MCPFeedback.FeedbackApp.prototype);
+    app.currentSessionId = 'session-A';
+    app.settingsManager = {
+        get: (key) => settings[key],
+        set: (key, value) => {
+            settings[key] = value;
+        },
+    };
+    app.promptManager = {
+        getPromptById: (id) =>
+            ['p1', 'p2'].includes(id) ? { id, isAutoSubmit: true, content: '繼續' } : null,
+    };
+    app.uiManager = { getFeedbackState: () => ui.state };
+    // 倒數條與設定頁標籤的顯示與這些案例無關
+    app.showCountdownDisplay = () => {};
+    app.hideCountdownDisplay = () => {};
+    app.updateCountdownDisplay = () => {};
+    app.updateCountdownPauseState = () => {};
+    app.updateAutoSubmitStatus = () => {};
+    // 到期時真實流程會提交回饋並停止倒數；這裡只記次數，要不要停止由各案例自己決定
+    app.performAutoSubmit = () => {
+        calls.submitted++;
+    };
+    app.initializeAutoSubmitManager();
+
+    return {
+        app,
+        timers,
+        settings,
+        ui,
+        calls,
+        remaining: () => app.autoSubmitManager.countdown.getRemainingTime(),
+    };
+}
+
+test('自動提交倒數：同一會話重複的 waiting 狀態推送不會重置倒數', () => {
+    const { app, timers, remaining, calls } = makeAutoSubmitApp();
+    app._originalCheckAndStartAutoSubmit();
+    timers.advance(70 * 1000);
+    assert.equal(remaining(), 50);
+
+    // WebSocket 重連、伺服器補發狀態等，都會讓頁面再檢查一次
+    app._originalCheckAndStartAutoSubmit();
+    app._originalCheckAndStartAutoSubmit();
+
+    assert.equal(remaining(), 50);
+    assert.equal(timers.intervalsCreated, 1, '不能重建計時器');
+    timers.advance(50 * 1000);
+    assert.equal(calls.submitted, 1);
+});
+
+test('自動提交倒數：伺服器每個心跳都補發狀態時，倒數仍能走完並自動提交', () => {
+    // Cursor 取消調用、或軟超時返回後沒人接續時，伺服器每個心跳（60 秒）補發一次 waiting 狀態；
+    // 以前每次都把倒數歸零，大於等於 60 秒的倒數永遠到不了 0
+    const { app, timers, calls } = makeAutoSubmitApp();
+    app._originalCheckAndStartAutoSubmit();
+
+    timers.advance(60 * 1000);
+    app._originalCheckAndStartAutoSubmit();
+    timers.advance(60 * 1000);
+
+    assert.equal(calls.submitted, 1);
+});
+
+test('自動提交倒數：新會話重新開始倒數', () => {
+    const { app, timers, remaining } = makeAutoSubmitApp();
+    app._originalCheckAndStartAutoSubmit();
+    timers.advance(70 * 1000);
+
+    app.currentSessionId = 'session-B';
+    app._originalCheckAndStartAutoSubmit();
+
+    assert.equal(remaining(), 120);
+    assert.equal(timers.intervalsCreated, 2);
+});
+
+test('自動提交倒數：修改倒數時間或提示詞後重新開始倒數', () => {
+    const { app, timers, settings, remaining } = makeAutoSubmitApp();
+    app._originalCheckAndStartAutoSubmit();
+    timers.advance(70 * 1000);
+
+    settings.autoSubmitTimeout = 60;
+    app._originalCheckAndStartAutoSubmit();
+    assert.equal(remaining(), 60);
+
+    timers.advance(10 * 1000);
+    settings.autoSubmitPromptId = 'p2';
+    app._originalCheckAndStartAutoSubmit();
+    assert.equal(remaining(), 60);
+    assert.equal(app.autoSubmitManager.currentPromptId, 'p2');
+});
+
+test('自動提交倒數：暫停中的倒數不會被重複推送重置或恢復', () => {
+    const { app, timers, remaining } = makeAutoSubmitApp();
+    app._originalCheckAndStartAutoSubmit();
+    timers.advance(30 * 1000);
+    app.autoSubmitManager.pause();
+
+    app._originalCheckAndStartAutoSubmit();
+
+    assert.equal(app.autoSubmitManager.countdown.isPaused(), true);
+    assert.equal(remaining(), 90);
+    timers.advance(60 * 1000);
+    assert.equal(remaining(), 90, '暫停期間不走時間');
+});
+
+test('自動提交倒數：倒數走完卻沒被停止時，下一次檢查會重新啟動', () => {
+    const { app, timers, remaining, calls } = makeAutoSubmitApp();
+    app._originalCheckAndStartAutoSubmit();
+    timers.advance(120 * 1000);
+    assert.equal(calls.submitted, 1);
+
+    app._originalCheckAndStartAutoSubmit();
+
+    assert.equal(remaining(), 120);
+});
+
+test('自動提交倒數：停止後同一會話再進入等待會重新啟動（撤回後恢復等待）', () => {
+    const { app, remaining } = makeAutoSubmitApp();
+    app._originalCheckAndStartAutoSubmit();
+    app.autoSubmitManager.stop();
+
+    app._originalCheckAndStartAutoSubmit();
+
+    assert.equal(remaining(), 120);
+});
+
+test('自動提交倒數：不在等待回饋狀態或自動提交被關閉時停止倒數', () => {
+    const { app, ui, settings } = makeAutoSubmitApp();
+    app._originalCheckAndStartAutoSubmit();
+    assert.ok(app.autoSubmitManager.countdown);
+
+    ui.state = PENDING;
+    app._originalCheckAndStartAutoSubmit();
+    assert.equal(app.autoSubmitManager.countdown, null);
+
+    ui.state = WAITING;
+    app._originalCheckAndStartAutoSubmit();
+    assert.ok(app.autoSubmitManager.countdown);
+
+    settings.autoSubmitEnabled = false;
+    app._originalCheckAndStartAutoSubmit();
+    assert.equal(app.autoSubmitManager.countdown, null);
 });

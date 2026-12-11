@@ -1702,6 +1702,9 @@
                 countdown: null,
                 isEnabled: false,
                 currentPromptId: null,
+                // 倒數是為哪個會話、多少秒啟動的，用來判斷重複的狀態推送要不要重置倒數
+                currentSessionId: null,
+                currentTimeoutSeconds: null,
 
                 // 啟動自動提交
                 start: function(timeoutSeconds, promptId) {
@@ -1709,6 +1712,8 @@
 
                     this.isEnabled = true;
                     this.currentPromptId = promptId;
+                    this.currentSessionId = self.currentSessionId;
+                    this.currentTimeoutSeconds = timeoutSeconds;
 
                     // 顯示倒數計時器
                     self.showCountdownDisplay();
@@ -1739,11 +1744,21 @@
 
                     this.isEnabled = false;
                     this.currentPromptId = null;
+                    this.currentSessionId = null;
+                    this.currentTimeoutSeconds = null;
 
                     // 隱藏倒數計時器
                     self.hideCountdownDisplay();
 
                     console.log('⏸️ 自動提交倒數計時已停止');
+                },
+
+                // 倒數是否已經在為同一個會話、同一個提示詞、同一個時長進行（暫停中也算；已走完的不算）
+                isCountingFor: function(timeoutSeconds, promptId, sessionId) {
+                    return !!this.countdown && !this.countdown.isCompleted() &&
+                        this.currentSessionId === sessionId &&
+                        this.currentPromptId === promptId &&
+                        Number(this.currentTimeoutSeconds) === Number(timeoutSeconds);
                 },
 
                 // 暫停倒數計時
@@ -1836,6 +1851,12 @@
 
         // 如果所有條件都滿足，啟動自動提交
         if (autoSubmitEnabled && validAutoSubmitPrompt && autoSubmitTimeout && isWaitingForFeedback) {
+            // 同一會話重複的 waiting 狀態推送也會走到這裡：WebSocket 重連、Cursor 取消調用或軟超時後
+            // 沒人接續時伺服器每個心跳的補發。倒數已在為同一會話、同一提示詞、同一時長進行就要保留——
+            // 重啟會讓倒數歸零重來，狀態被反覆推送時永遠到不了 0；使用者暫停中的倒數也不該被悄悄重置
+            if (this.autoSubmitManager.isCountingFor(autoSubmitTimeout, autoSubmitPromptId, this.currentSessionId)) {
+                return;
+            }
             console.log('✅ 自動提交條件滿足，啟動倒數計時器');
             this.autoSubmitManager.start(autoSubmitTimeout, autoSubmitPromptId);
             this.updateAutoSubmitStatus('enabled', autoSubmitTimeout);
