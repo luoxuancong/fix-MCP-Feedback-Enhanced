@@ -2,13 +2,14 @@
  * MCP Feedback Enhanced - AI 工作期間糾正管理模組
  * =============================================
  *
- * 回饋送達後 AI 還在工作，使用者發現它走偏了：在同一個輸入框發送「糾正」。
+ * 回饋送達後 AI 還在工作，使用者發現它走偏了：在糾正面板自己的輸入框發送「糾正」，
+ * 回饋輸入框維持禁用，不與糾正混用。
  * 糾正由伺服器放進收件箱，Cursor 的 hook 在 AI 下一次工具調用之前把它交給 AI；
  * 沒有安裝 hook（或 AI 一直沒有再調用工具）時，AI 下一次調用 interactive_feedback
  * 會隨調用結果補發，不會丟失。
  *
  * 本模組負責頁面這一側：
- * - 糾正面板：提示、已發送的糾正列表（待送達 / AI 已收到 / 已補發 / 已撤銷 / 已過期）；
+ * - 糾正面板：提示、已發送的糾正列表（待送達 / AI 已收到 / 已補發 / 已撤銷 / 已過期）、糾正輸入框；
  * - 發送糾正、撤銷還沒送達的糾正；
  * - 有待送達的糾正時輕量輪詢送達狀態。
  *
@@ -33,9 +34,6 @@
         too_many: ['interrupt.tooMany', '還有太多糾正尚未送達，請稍後再發'],
         not_submitted: ['interrupt.notSubmitted', '目前還不能發送糾正，請等回饋送出後再試']
     };
-
-    // 「AI 工作中」時輸入框的提示文字（i18n 缺失時的預設）
-    const WORKING_PLACEHOLDER = 'AI 還在工作。想讓它改變做法？在這裡輸入糾正，AI 下一次執行工具時會收到。';
 
     // 糾正狀態 -> [翻譯 key, 繁中預設]
     const STATUS_LABELS = {
@@ -69,8 +67,8 @@
      *
      * @param {Object} options
      *   - send(message) -> boolean：送出 WebSocket 訊息
-     *   - view：{ showPanel, hidePanel, setHint(text), renderItems(items, onRevoke), setPlaceholderMode(bool) }
-     *   - getText() -> string / clearText()：讀取、清空輸入框
+     *   - view：{ showPanel, hidePanel, setHint(text), renderItems(items, onRevoke), setBusy(bool) }
+     *   - getText() -> string / clearText()：讀取、清空糾正輸入框
      *   - notify(text, type)：顯示提示
      *   - requestStatus()：向伺服器要一次狀態（兜底）
      *   - timers：{ setInterval, clearInterval, setTimeout, clearTimeout }，測試時替換
@@ -120,10 +118,9 @@
     InterruptManager.prototype.setWorking = function(working) {
         if (this.working !== working) {
             this.working = working;
-            this.view.setPlaceholderMode(working);
             if (!working) {
-                this.submitting = false;
-                this.clearSubmitTimer();
+                this.finishSubmit();
+                this.discardDraft();
             }
         }
         this.updatePolling();
@@ -134,10 +131,8 @@
      *
      * 送達通知不帶 status_update，所以不能等 syncFromStatus。
      * 呼叫方須先確認伺服器支援糾正（capabilities.interrupt）。
-     * 輸入框裡還留著剛提交的原文，清掉，接下來這裡只用來寫糾正。
      */
     InterruptManager.prototype.onFeedbackDelivered = function() {
-        this.clearText();
         this.setWorking(true);
         this.render();
     };
@@ -165,7 +160,7 @@
     };
 
     /**
-     * 發送糾正：文字來自主輸入框，伺服器回執後才清空輸入框
+     * 發送糾正：文字來自糾正輸入框，伺服器回執後才清空；等回執期間發送按鈕停用
      */
     InterruptManager.prototype.submit = function() {
         const text = (this.getText() || '').trim();
@@ -178,15 +173,15 @@
         }
 
         this.submitting = true;
+        this.view.setBusy(true);
         const self = this;
         this.submitTimer = this.setTimeoutFn(function() {
             self.submitTimer = null;
-            self.submitting = false;
+            self.finishSubmit();
         }, SUBMIT_TIMEOUT_MS);
 
         if (!this.send({ type: 'submit_interrupt', text: text })) {
-            this.submitting = false;
-            this.clearSubmitTimer();
+            this.finishSubmit();
             this.notify(translate('feedback.sendFailed', '傳送失敗，請重試'), 'error');
         }
     };
@@ -263,6 +258,19 @@
     InterruptManager.prototype.finishSubmit = function() {
         this.submitting = false;
         this.clearSubmitTimer();
+        this.view.setBusy(false);
+    };
+
+    /**
+     * 離開「AI 工作中」時，輸入框裡還沒發送的糾正已經沒有對象可以糾正：
+     * 清掉並提示，免得下一輪冒出上一輪的舊內容
+     */
+    InterruptManager.prototype.discardDraft = function() {
+        const hadText = !!(this.getText() || '').trim();
+        this.clearText();
+        if (hadText) {
+            this.notify(translate('interrupt.draftDiscarded', '本輪已結束，未發送的糾正已清除'), 'info');
+        }
     };
 
     InterruptManager.prototype.clearSubmitTimer = function() {
@@ -310,14 +318,11 @@
         const panel = doc.getElementById('interruptPanel');
         const hint = doc.getElementById('interruptHint');
         const list = doc.getElementById('interruptList');
-        const input = doc.getElementById('combinedFeedbackText');
-        if (!panel || !hint || !list || !input) {
+        const input = doc.getElementById('interruptInput');
+        const sendBtn = doc.getElementById('interruptSendBtn');
+        if (!panel || !hint || !list || !input || !sendBtn) {
             return null;
         }
-
-        // 輸入框原本的提示文字（翻譯 key 與當前文字），離開「AI 工作中」時還原
-        let originalKey = null;
-        let originalText = '';
 
         return {
             showPanel: function() {
@@ -361,29 +366,26 @@
                 });
             },
             /**
-             * 輸入框的提示文字：工作中提示「在這裡寫糾正」，離開時還原
-             * data-i18n-placeholder 要同步，否則切換語言會把它翻回原來的文字
+             * 等伺服器回執期間停用發送按鈕，防止連點重複發送
              */
-            setPlaceholderMode: function(on) {
-                if (originalKey === null) {
-                    originalKey = input.getAttribute('data-i18n-placeholder') || '';
-                    originalText = input.placeholder;
-                }
-                if (on) {
-                    input.setAttribute('data-i18n-placeholder', 'interrupt.placeholder');
-                    input.placeholder = translate('interrupt.placeholder', WORKING_PLACEHOLDER);
-                    return;
-                }
-
-                if (originalKey) {
-                    input.setAttribute('data-i18n-placeholder', originalKey);
-                } else {
-                    input.removeAttribute('data-i18n-placeholder');
-                }
-                // 缺翻譯時 t() 回傳 key 本身，不能拿來當提示文字
-                const restored = originalKey && window.i18nManager ?
-                    window.i18nManager.t(originalKey, {}) : '';
-                input.placeholder = restored && restored !== originalKey ? restored : originalText;
+            setBusy: function(busy) {
+                sendBtn.disabled = busy;
+            },
+            /**
+             * 綁定發送：點發送按鈕，或在糾正輸入框按 Ctrl/Cmd+Enter
+             */
+            bind: function(onSubmit) {
+                sendBtn.addEventListener('click', function() {
+                    onSubmit();
+                });
+                input.addEventListener('keydown', function(event) {
+                    if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+                        event.preventDefault();
+                        // 頁面全域的 Ctrl+Enter 是提交回饋，這裡的按鍵只屬於糾正
+                        event.stopPropagation();
+                        onSubmit();
+                    }
+                });
             }
         };
     }

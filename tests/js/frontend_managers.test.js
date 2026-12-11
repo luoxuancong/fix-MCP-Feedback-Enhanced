@@ -37,11 +37,10 @@ const TRANSLATIONS = {
     'interrupt.notSubmitted': 'NOT_SUBMITTED',
     'interrupt.hintHook': 'HINT_HOOK',
     'interrupt.hintNoHook': 'HINT_NO_HOOK',
-    'interrupt.placeholder': 'WORKING_PLACEHOLDER',
+    'interrupt.draftDiscarded': 'DRAFT_DISCARDED',
     'interrupt.revoke': 'REVOKE_BTN',
     'interrupt.status.pending': 'ST_PENDING',
     'interrupt.status.consumed': 'ST_CONSUMED',
-    'feedback.detailedPlaceholder': 'ORIGINAL_PLACEHOLDER',
 };
 
 /**
@@ -146,6 +145,7 @@ class FakeElement {
         this.listeners = {};
         this.disabled = false;
         this.placeholder = '';
+        this.value = '';
         this.className = '';
         this._text = '';
     }
@@ -183,6 +183,23 @@ class FakeElement {
 
     click() {
         (this.listeners.click || []).forEach((fn) => fn());
+    }
+
+    /** 觸發事件監聽器；回傳事件物件，供檢查 preventDefault / stopPropagation 有沒有被呼叫 */
+    dispatch(type, init = {}) {
+        const event = {
+            ...init,
+            defaultPrevented: false,
+            propagationStopped: false,
+            preventDefault() {
+                this.defaultPrevented = true;
+            },
+            stopPropagation() {
+                this.propagationStopped = true;
+            },
+        };
+        (this.listeners[type] || []).forEach((fn) => fn(event));
+        return event;
     }
 }
 
@@ -544,7 +561,7 @@ function makeInterrupt(overrides = {}) {
         notices: [],
         statusRequests: 0,
         cleared: 0,
-        placeholderModes: [],
+        busyCalls: [],
         panelVisible: false,
         hint: '',
         rendered: null,
@@ -562,8 +579,8 @@ function makeInterrupt(overrides = {}) {
         renderItems(items, onRevoke) {
             state.rendered = { items, onRevoke };
         },
-        setPlaceholderMode(on) {
-            state.placeholderModes.push(on);
+        setBusy(on) {
+            state.busyCalls.push(on);
         },
     };
     const manager = new InterruptManager({
@@ -599,7 +616,6 @@ test('糾正：伺服器支援且回饋已送達時進入工作模式並顯示�
     manager.syncFromStatus(WORKING_STATUS);
 
     assert.equal(state.panelVisible, true);
-    same(state.placeholderModes, [true]);
     assert.equal(state.hint, 'HINT_HOOK');
 });
 
@@ -609,17 +625,15 @@ test('糾正：舊版伺服器沒有 capabilities 時完全不啟用', () => {
     manager.syncFromStatus({ status: 'feedback_submitted' });
 
     assert.equal(state.panelVisible, false);
-    same(state.placeholderModes, []);
 });
 
-test('糾正：離開已提交狀態時收起面板並還原輸入框提示', () => {
+test('糾正：離開已提交狀態時收起面板', () => {
     const { manager, state } = makeInterrupt();
     manager.syncFromStatus(WORKING_STATUS);
 
     manager.syncFromStatus({ ...WORKING_STATUS, status: 'waiting' });
 
     assert.equal(state.panelVisible, false);
-    same(state.placeholderModes, [true, false]);
 });
 
 test('糾正：hook 沒裝時提示糾正只能在下一次呼叫時送達', () => {
@@ -820,16 +834,14 @@ test('糾正：撤銷請求送出的是糾正 id', () => {
     same(state.sent.at(-1), { type: 'revoke_interrupt', id: 'abc' });
 });
 
-test('糾正：回饋送達後進入工作模式，清掉輸入框裡已提交的原文並顯示面板', () => {
+test('糾正：回饋送達後進入工作模式並顯示面板', () => {
     // 送達通知不帶 status_update：沒收到 syncFromStatus 也要能進入工作模式
-    const { manager, state } = makeInterrupt({ text: '剛提交的原文' });
+    const { manager, state } = makeInterrupt({ text: '' });
 
     manager.onFeedbackDelivered();
 
-    assert.equal(state.cleared, 1);
-    assert.equal(state.text, '');
+    assert.equal(state.cleared, 0);
     assert.equal(state.panelVisible, true);
-    assert.deepEqual(state.placeholderModes, [true]);
 });
 
 test('糾正：送達後收到狀態同步仍保持工作模式，結束後才收起', () => {
@@ -838,11 +850,10 @@ test('糾正：送達後收到狀態同步仍保持工作模式，結束後才�
 
     manager.syncFromStatus(WORKING_STATUS);
     assert.equal(state.panelVisible, true);
-    assert.deepEqual(state.placeholderModes, [true]); // 沒有多餘的切換
+    assert.equal(state.cleared, 0); // 仍在工作中，不會把輸入框裡的糾正清掉
 
     manager.syncFromStatus({ ...WORKING_STATUS, status: 'completed' });
     assert.equal(state.panelVisible, false);
-    assert.deepEqual(state.placeholderModes, [true, false]);
 });
 
 test('糾正：新會話重置後面板收起、列表清空', () => {
@@ -859,6 +870,101 @@ test('糾正：新會話重置後面板收起、列表清空', () => {
     same(manager.items, []);
 });
 
+test('糾正：離開工作模式時清掉沒發送的糾正並提示', () => {
+    const { manager, state } = makeInterrupt({ text: '寫到一半的糾正' });
+    manager.syncFromStatus(WORKING_STATUS);
+
+    // AI 回來重新呼叫了 interactive_feedback：上一輪的糾正已經沒有對象
+    manager.syncFromStatus({ ...WORKING_STATUS, status: 'waiting' });
+
+    assert.equal(state.cleared, 1);
+    assert.equal(state.text, '');
+    same(state.notices, [['DRAFT_DISCARDED', 'info']]);
+});
+
+test('糾正：離開工作模式時輸入框只有空白就悄悄清掉，不提示', () => {
+    const { manager, state } = makeInterrupt({ text: '  \n ' });
+    manager.syncFromStatus(WORKING_STATUS);
+
+    manager.syncFromStatus({ ...WORKING_STATUS, status: 'waiting' });
+
+    assert.equal(state.text, '');
+    same(state.notices, []);
+});
+
+test('糾正：新會話重置時同樣清掉沒發送的糾正', () => {
+    const { manager, state } = makeInterrupt({ text: '舊的糾正' });
+    manager.syncFromStatus(WORKING_STATUS);
+
+    manager.reset();
+
+    assert.equal(state.text, '');
+    same(state.notices, [['DRAFT_DISCARDED', 'info']]);
+});
+
+test('糾正：沒進入過工作模式時重置，不動輸入框也不提示', () => {
+    const { manager, state } = makeInterrupt({ text: '別處的內容' });
+
+    manager.reset();
+
+    assert.equal(state.cleared, 0);
+    same(state.notices, []);
+});
+
+test('糾正：等回執期間發送按鈕停用，回執、拒絕、超時、發送失敗後都會恢復', () => {
+    const lastBusy = (state) => state.busyCalls.at(-1);
+
+    // 回執到了
+    let ctx = makeInterrupt();
+    ctx.manager.syncFromStatus(WORKING_STATUS);
+    ctx.manager.submit();
+    assert.equal(lastBusy(ctx.state), true);
+    ctx.manager.handleMessage({
+        type: 'interrupt_posted',
+        item: { id: 'a', text: 'x', status: 'pending' },
+        interrupts: [{ id: 'a', text: 'x', status: 'pending' }],
+    });
+    assert.equal(lastBusy(ctx.state), false);
+
+    // 被伺服器拒絕
+    ctx = makeInterrupt();
+    ctx.manager.syncFromStatus(WORKING_STATUS);
+    ctx.manager.submit();
+    ctx.manager.handleMessage({ type: 'interrupt_rejected', reason: 'too_long' });
+    assert.equal(lastBusy(ctx.state), false);
+
+    // 一直沒有回執：超時後恢復
+    ctx = makeInterrupt();
+    ctx.manager.syncFromStatus(WORKING_STATUS);
+    ctx.manager.submit();
+    assert.equal(lastBusy(ctx.state), true);
+    ctx.timers.advance(9000);
+    assert.equal(lastBusy(ctx.state), false);
+
+    // 發送失敗
+    ctx = makeInterrupt({ sendOk: false });
+    ctx.manager.syncFromStatus(WORKING_STATUS);
+    ctx.manager.submit();
+    assert.equal(lastBusy(ctx.state), false);
+
+    // 內容是空的：根本不會進入忙碌
+    ctx = makeInterrupt({ text: ' ' });
+    ctx.manager.syncFromStatus(WORKING_STATUS);
+    ctx.manager.submit();
+    same(ctx.state.busyCalls, []);
+});
+
+test('糾正：離開工作模式時發送按鈕恢復可用', () => {
+    const { manager, state } = makeInterrupt();
+    manager.syncFromStatus(WORKING_STATUS);
+    manager.submit();
+    assert.equal(state.busyCalls.at(-1), true);
+
+    manager.syncFromStatus({ ...WORKING_STATUS, status: 'waiting' });
+
+    assert.equal(state.busyCalls.at(-1), false);
+});
+
 test('糾正：忽略不認識的訊息類型', () => {
     const { manager, state } = makeInterrupt();
 
@@ -867,14 +973,18 @@ test('糾正：忽略不認識的訊息類型', () => {
     same(state.notices, []);
 });
 
+// 糾正面板視圖依賴的頁面元素：缺任何一個，功能就不啟用
+const INTERRUPT_VIEW_IDS = [
+    'interruptPanel',
+    'interruptHint',
+    'interruptList',
+    'interruptInput',
+    'interruptSendBtn',
+];
+
 test('糾正 DOM：糾正文字只當純文字顯示，HTML 不會被解析', () => {
     const { createInterruptView } = load('interrupt-manager.js');
-    const doc = new FakeDocument([
-        'interruptPanel',
-        'interruptHint',
-        'interruptList',
-        'combinedFeedbackText',
-    ]);
+    const doc = new FakeDocument(INTERRUPT_VIEW_IDS);
     const view = createInterruptView(doc);
     const evil = '<img src=x onerror=alert(1)><script>alert(2)</script>';
 
@@ -891,12 +1001,7 @@ test('糾正 DOM：糾正文字只當純文字顯示，HTML 不會被解析', ()
 
 test('糾正 DOM：只有待送達的糾正有撤銷按鈕，點擊後按鈕停用並回報 id', () => {
     const { createInterruptView } = load('interrupt-manager.js');
-    const doc = new FakeDocument([
-        'interruptPanel',
-        'interruptHint',
-        'interruptList',
-        'combinedFeedbackText',
-    ]);
+    const doc = new FakeDocument(INTERRUPT_VIEW_IDS);
     const view = createInterruptView(doc);
     const revoked = [];
 
@@ -918,12 +1023,7 @@ test('糾正 DOM：只有待送達的糾正有撤銷按鈕，點擊後按鈕停�
 
 test('糾正 DOM：重新渲染會清掉舊列表', () => {
     const { createInterruptView } = load('interrupt-manager.js');
-    const doc = new FakeDocument([
-        'interruptPanel',
-        'interruptHint',
-        'interruptList',
-        'combinedFeedbackText',
-    ]);
+    const doc = new FakeDocument(INTERRUPT_VIEW_IDS);
     const view = createInterruptView(doc);
     const item = { id: 'a', text: 'x', status: 'consumed', label: 'L' };
 
@@ -933,51 +1033,65 @@ test('糾正 DOM：重新渲染會清掉舊列表', () => {
     assert.equal(doc.byId.interruptList.children.length, 1);
 });
 
-test('糾正 DOM：輸入框提示在工作模式與一般模式之間切換並可還原', () => {
+test('糾正 DOM：點發送按鈕、或在輸入框按 Ctrl/Cmd+Enter 都會發送，並擋住頁面全域的 Ctrl+Enter', () => {
     const { createInterruptView } = load('interrupt-manager.js');
-    const doc = new FakeDocument([
-        'interruptPanel',
-        'interruptHint',
-        'interruptList',
-        'combinedFeedbackText',
-    ]);
-    const input = doc.byId.combinedFeedbackText;
-    input.setAttribute('data-i18n-placeholder', 'feedback.detailedPlaceholder');
-    input.placeholder = 'ORIGINAL_PLACEHOLDER';
+    const doc = new FakeDocument(INTERRUPT_VIEW_IDS);
     const view = createInterruptView(doc);
+    let submitted = 0;
+    view.bind(() => {
+        submitted++;
+    });
 
-    view.setPlaceholderMode(true);
-    assert.equal(input.placeholder, 'WORKING_PLACEHOLDER');
-    assert.equal(input.getAttribute('data-i18n-placeholder'), 'interrupt.placeholder');
+    doc.byId.interruptSendBtn.click();
+    assert.equal(submitted, 1);
 
-    view.setPlaceholderMode(false);
-    assert.equal(input.placeholder, 'ORIGINAL_PLACEHOLDER');
-    assert.equal(input.getAttribute('data-i18n-placeholder'), 'feedback.detailedPlaceholder');
+    const ctrlEnter = doc.byId.interruptInput.dispatch('keydown', { key: 'Enter', ctrlKey: true });
+    assert.equal(submitted, 2);
+    assert.equal(ctrlEnter.defaultPrevented, true);
+    // 全域的 Ctrl+Enter 是「提交回饋」：不擋住的話會再跳一次「回饋已提交」的警告
+    assert.equal(ctrlEnter.propagationStopped, true);
+
+    doc.byId.interruptInput.dispatch('keydown', { key: 'Enter', metaKey: true });
+    assert.equal(submitted, 3);
 });
 
-test('糾正 DOM：缺翻譯時還原回原本的文字，不會把 key 當提示', () => {
-    const { createInterruptView } = load('interrupt-manager.js', { i18n: false });
-    const doc = new FakeDocument([
-        'interruptPanel',
-        'interruptHint',
-        'interruptList',
-        'combinedFeedbackText',
-    ]);
-    const input = doc.byId.combinedFeedbackText;
-    input.setAttribute('data-i18n-placeholder', 'feedback.detailedPlaceholder');
-    input.placeholder = '原本的提示';
+test('糾正 DOM：單獨的 Enter 與其他組合鍵不會發送，也不攔截事件', () => {
+    const { createInterruptView } = load('interrupt-manager.js');
+    const doc = new FakeDocument(INTERRUPT_VIEW_IDS);
     const view = createInterruptView(doc);
+    let submitted = 0;
+    view.bind(() => {
+        submitted++;
+    });
 
-    view.setPlaceholderMode(true);
-    view.setPlaceholderMode(false);
+    const plainEnter = doc.byId.interruptInput.dispatch('keydown', { key: 'Enter' });
+    doc.byId.interruptInput.dispatch('keydown', { key: 'a', ctrlKey: true });
 
-    assert.equal(input.placeholder, '原本的提示');
+    assert.equal(submitted, 0);
+    assert.equal(plainEnter.defaultPrevented, false); // 單獨的 Enter 仍是換行
+    assert.equal(plainEnter.propagationStopped, false);
 });
 
-test('糾正 DOM：頁面缺少元素時回傳 null（舊模板不啟用功能）', () => {
+test('糾正 DOM：忙碌時發送按鈕停用，結束後恢復', () => {
+    const { createInterruptView } = load('interrupt-manager.js');
+    const doc = new FakeDocument(INTERRUPT_VIEW_IDS);
+    const view = createInterruptView(doc);
+
+    view.setBusy(true);
+    assert.equal(doc.byId.interruptSendBtn.disabled, true);
+
+    view.setBusy(false);
+    assert.equal(doc.byId.interruptSendBtn.disabled, false);
+});
+
+test('糾正 DOM：缺少任何一個元素都回傳 null（舊模板不啟用功能）', () => {
     const { createInterruptView } = load('interrupt-manager.js');
 
     assert.equal(createInterruptView(new FakeDocument([])), null);
+    for (const missing of INTERRUPT_VIEW_IDS) {
+        const ids = INTERRUPT_VIEW_IDS.filter((id) => id !== missing);
+        assert.equal(createInterruptView(new FakeDocument(ids)), null, missing);
+    }
 });
 
 // ---------------------------------------------------------------- 自動提交倒數（app.js）
@@ -1154,4 +1268,143 @@ test('自動提交倒數：不在等待回饋狀態或自動提交被關閉時�
     settings.autoSubmitEnabled = false;
     app._originalCheckAndStartAutoSubmit();
     assert.equal(app.autoSubmitManager.countdown, null);
+});
+
+// ---------------------------------------------------------------- 提交後的表單與糾正面板（app.js）
+
+/**
+ * 載入真正的 app.js，建出只帶提交相關依賴的 FeedbackApp：
+ * 驗證提交後表單怎麼處理、新會話時怎麼清空，以及回饋送達後糾正面板的接線
+ */
+function makeSubmitApp({ sendOk = true, interruptSupported = true } = {}) {
+    const sandbox = { console: { log() {}, warn() {}, error() {} } };
+    sandbox.window = sandbox;
+    vm.createContext(sandbox);
+    for (const file of ['utils/time-utils.js', '../app.js']) {
+        const filename = path.join(MODULES, file);
+        vm.runInContext(fs.readFileSync(filename, 'utf8'), sandbox, { filename });
+    }
+    const constants = {
+        FEEDBACK_WAITING: WAITING,
+        FEEDBACK_PROCESSING: 'processing',
+        FEEDBACK_SUBMITTED: 'feedback_submitted',
+        FEEDBACK_PENDING_SEND: PENDING,
+        MESSAGE_SUCCESS: 'success',
+        MESSAGE_WARNING: 'warning',
+        MESSAGE_ERROR: 'error',
+    };
+    sandbox.MCPFeedback.Utils.CONSTANTS = constants;
+    sandbox.MCPFeedback.Utils.showMessage = () => {};
+
+    const ui = { state: WAITING };
+    const calls = { sent: [], resetForm: [], clearImages: 0, delivered: 0 };
+    const app = Object.create(sandbox.MCPFeedback.FeedbackApp.prototype);
+    app.serverCapabilities = interruptSupported ? { interrupt: true } : {};
+    app.pendingSendManager = null;
+    app.autoSubmitManager = null;
+    app.uiManager = {
+        getFeedbackState: () => ui.state,
+        setFeedbackState: (state) => {
+            ui.state = state;
+        },
+        setLastSubmissionTime: () => {},
+        resetFeedbackForm: (clearText) => calls.resetForm.push(clearText),
+    };
+    app.imageHandler = {
+        clearImages: () => {
+            calls.clearImages++;
+        },
+    };
+    app.interruptManager = {
+        onFeedbackDelivered: () => {
+            calls.delivered++;
+        },
+    };
+    app.webSocketManager = {
+        send: (message) => {
+            calls.sent.push(message);
+            return sendOk;
+        },
+        stopSessionTimeout: () => {},
+    };
+    app.recordUserMessage = () => {};
+    app.renderCallInterruptedBanner = () => {};
+    app.updateSummaryStatus = () => {};
+    return { app, ui, calls, constants };
+}
+
+test('提交回饋：發送成功後文字與圖片都先留著，不清空圖片', () => {
+    const { app, calls } = makeSubmitApp();
+    const images = [{ name: 'a.png', data: 'xxx' }];
+
+    app.submitFeedbackInternal({
+        feedback: '看這張圖',
+        images,
+        settings: {},
+        submission_method: 'manual',
+    });
+
+    assert.equal(calls.sent.length, 1);
+    assert.equal(calls.sent[0].type, 'submit_feedback');
+    same(calls.sent[0].images, images);
+    same(calls.resetForm, [false]); // false：不清空文字
+    assert.equal(calls.clearImages, 0, '圖片要和文字一樣先留著，等下一個會話才清');
+});
+
+test('提交回饋：發送失敗時恢復等待狀態，表單與圖片都不動', () => {
+    const { app, ui, calls } = makeSubmitApp({ sendOk: false });
+
+    app.submitFeedbackInternal({
+        feedback: 'x',
+        images: [{ name: 'a.png' }],
+        settings: {},
+        submission_method: 'manual',
+    });
+
+    assert.equal(ui.state, WAITING);
+    same(calls.resetForm, []);
+    assert.equal(calls.clearImages, 0);
+});
+
+test('新會話：上一輪已送出的文字與圖片一起清掉', () => {
+    const { app, calls } = makeSubmitApp();
+
+    app.clearFeedback();
+
+    same(calls.resetForm, [true]); // true：連文字一起清
+    assert.equal(calls.clearImages, 1);
+});
+
+test('新會話：已提交、處理中、待送出時要清空表單，還在等待的草稿則保留', () => {
+    const { app, ui, constants } = makeSubmitApp();
+
+    for (const state of [
+        constants.FEEDBACK_SUBMITTED,
+        constants.FEEDBACK_PROCESSING,
+        constants.FEEDBACK_PENDING_SEND,
+    ]) {
+        ui.state = state;
+        assert.equal(app.shouldClearFeedbackOnNewSession(), true, state);
+    }
+    ui.state = WAITING;
+    assert.equal(app.shouldClearFeedbackOnNewSession(), false);
+});
+
+test('回饋送達：伺服器支援糾正時顯示糾正面板，不碰回饋輸入框與圖片', () => {
+    const { app, ui, calls, constants } = makeSubmitApp();
+
+    app.handleFeedbackReceived({});
+
+    assert.equal(ui.state, constants.FEEDBACK_SUBMITTED);
+    assert.equal(calls.delivered, 1);
+    same(calls.resetForm, []);
+    assert.equal(calls.clearImages, 0);
+});
+
+test('回饋送達：伺服器不支援糾正時維持原行為，不進入糾正模式', () => {
+    const { app, calls } = makeSubmitApp({ interruptSupported: false });
+
+    app.handleFeedbackReceived({});
+
+    assert.equal(calls.delivered, 0);
 });

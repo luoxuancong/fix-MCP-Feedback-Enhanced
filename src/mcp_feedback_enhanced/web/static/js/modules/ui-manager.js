@@ -22,11 +22,7 @@
         this.currentTab = options.currentTab || 'combined';
         this.feedbackState = Utils.CONSTANTS.FEEDBACK_WAITING;
         this.layoutMode = options.layoutMode || 'combined-vertical';
-        this.lastSubmissionTime = null;
-        // 伺服器是否支援「AI 工作期間發送糾正」（由 status_update 的 capabilities 帶來）；
-        // 舊版伺服器沒有這項能力，已提交後輸入框維持禁用
-        this.interruptEnabled = false;
-        
+        this.lastSubmissionTime = null;        
         // UI 元素
         this.connectionIndicator = null;
         this.connectionText = null;
@@ -233,7 +229,7 @@
 
         const self = this;
         // 文字同時記在 data-i18n 上：切換語言時 applyTranslations 會依它重新翻譯，
-        // 不同步的話，切換語言會把「處理中」「發送糾正」等狀態文字換回「提交回饋」
+        // 不同步的話，切換語言會把「處理中」「已提交」等狀態文字換回「提交回饋」
         const setLabel = function(button, key, fallback) {
             button.setAttribute('data-i18n', key);
             button.textContent = window.i18nManager ? window.i18nManager.t(key, fallback) : fallback;
@@ -259,16 +255,9 @@
                     button.disabled = true;
                     break;
                 case Utils.CONSTANTS.FEEDBACK_SUBMITTED:
-                    if (self.interruptEnabled) {
-                        // AI 還在工作：同一個輸入框與按鈕改成「發送糾正」
-                        setLabel(button, 'buttons.sendInterrupt', '發送糾正');
-                        button.className = 'btn btn-warning';
-                        button.disabled = false;
-                    } else {
-                        setLabel(button, 'buttons.submitted', '已提交');
-                        button.className = 'btn btn-success';
-                        button.disabled = true;
-                    }
+                    setLabel(button, 'buttons.submitted', '已提交');
+                    button.className = 'btn btn-success';
+                    button.disabled = true;
                     break;
             }
         });
@@ -279,9 +268,7 @@
      */
     UIManager.prototype.updateFeedbackInputs = function() {
         const feedbackInput = Utils.safeQuerySelector('#combinedFeedbackText');
-        // 已提交後 AI 還在工作時，輸入框留給「發送糾正」使用
-        const canInput = this.feedbackState === Utils.CONSTANTS.FEEDBACK_WAITING ||
-            this.isInterruptMode();
+        const canInput = this.feedbackState === Utils.CONSTANTS.FEEDBACK_WAITING;
 
         if (feedbackInput) {
             feedbackInput.disabled = !canInput;
@@ -542,34 +529,13 @@
             button.textContent = button.getAttribute('data-original-text') || defaultText;
         });
 
-        // 待送出與「發送糾正」狀態的按鈕、輸入框由 updateUIState 按狀態管理，
+        // 待送出狀態的按鈕、輸入框由 updateUIState 按狀態管理，
         // 上面不能把它們重新啟用成「提交回饋」
-        if (this.feedbackState === Utils.CONSTANTS.FEEDBACK_PENDING_SEND || this.isInterruptMode()) {
+        if (this.feedbackState === Utils.CONSTANTS.FEEDBACK_PENDING_SEND) {
             this.updateUIState();
         }
 
         console.log('✅ 回饋表單重置完成');
-    };
-
-    /**
-     * 設定伺服器是否支援「AI 工作期間發送糾正」；變化時立即刷新按鈕與輸入框
-     */
-    UIManager.prototype.setInterruptEnabled = function(enabled) {
-        const value = enabled === true;
-        if (this.interruptEnabled === value) {
-            return;
-        }
-        this.interruptEnabled = value;
-        this.updateUIState();
-        this.updateStatusIndicator();
-    };
-
-    /**
-     * 是否處於「發送糾正」模式：回饋已送達、AI 還在工作，且伺服器支援糾正
-     */
-    UIManager.prototype.isInterruptMode = function() {
-        return this.interruptEnabled &&
-            this.feedbackState === Utils.CONSTANTS.FEEDBACK_SUBMITTED;
     };
 
     /**

@@ -15,6 +15,7 @@ import json
 import re
 import shutil
 import subprocess
+from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
@@ -36,6 +37,8 @@ REQUIRED_ELEMENT_IDS = (
     "interruptPanel",
     "interruptHint",
     "interruptList",
+    "interruptInput",
+    "interruptSendBtn",
     "retractWindowSeconds",
     "combinedFeedbackText",
     "submitBtn",
@@ -72,7 +75,7 @@ NEW_NOTIFICATION_CODES = (
 # 前端用到的新翻譯 key：字面量形式，或模板裡的 data-i18n 屬性
 TRANSLATION_KEY = re.compile(
     r"""['"]((?:pendingSend|interrupt|retractWindow|status\.pendingSend|
-        buttons\.(?:pendingSend|sendInterrupt))(?:\.[A-Za-z]+)*)['"]""",
+        buttons\.pendingSend)(?:\.[A-Za-z]+)*)['"]""",
     re.VERBOSE,
 )
 DATA_I18N_KEY = re.compile(r'data-i18n(?:-placeholder)?="([^"]+)"')
@@ -91,6 +94,31 @@ def _flatten(data: dict, prefix: str = "") -> dict[str, object]:
         else:
             flat[full] = value
     return flat
+
+
+class _IdsInsideDiv(HTMLParser):
+    """收集某個 id 的 <div> 之內所有元素的 id；只追蹤 div 的嵌套層數"""
+
+    def __init__(self, container_id: str) -> None:
+        super().__init__()
+        self.container_id = container_id
+        self.depth = 0  # 0 表示還沒進入容器；大於 0 是容器內 div 的嵌套層數
+        self.inside_ids: set[str] = set()
+
+    def handle_starttag(self, tag, attrs):
+        attributes = dict(attrs)
+        if self.depth == 0:
+            if tag == "div" and attributes.get("id") == self.container_id:
+                self.depth = 1
+            return
+        if tag == "div":
+            self.depth += 1
+        if attributes.get("id"):
+            self.inside_ids.add(attributes["id"])
+
+    def handle_endtag(self, tag):
+        if self.depth and tag == "div":
+            self.depth -= 1
 
 
 @pytest.fixture(scope="module")
@@ -125,6 +153,17 @@ class TestPageTemplate:
     def test_required_element_exists_exactly_once(self, page_html, element_id):
         """id 重複時 getElementById 只會拿到第一個，視圖會操作到錯的元素"""
         assert len(re.findall(rf'\bid="{element_id}"', page_html)) == 1
+
+    def test_interrupt_input_lives_inside_the_panel_apart_from_feedback_input(
+        self, page_html
+    ):
+        """糾正有自己的輸入框與發送按鈕：必須在面板裡（面板收起時一起消失），
+        且與回饋輸入框互相獨立，不能再共用同一個輸入框"""
+        parser = _IdsInsideDiv("interruptPanel")
+        parser.feed(page_html)
+        assert {"interruptInput", "interruptSendBtn"} <= parser.inside_ids
+        assert "combinedFeedbackText" not in parser.inside_ids
+        assert "submitBtn" not in parser.inside_ids
 
     def test_new_modules_load_after_namespace_and_before_app(self, page_html):
         scripts = re.findall(r'<script src="/static/js/([^"?]+)', page_html)

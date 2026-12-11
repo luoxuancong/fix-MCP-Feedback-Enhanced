@@ -669,7 +669,7 @@
     };
 
     /**
-     * 初始化 AI 工作期間的糾正：回饋送出後，同一個輸入框與按鈕改用來發送糾正
+     * 初始化 AI 工作期間的糾正：回饋送出後，在糾正面板自己的輸入框發送糾正（回饋輸入框維持禁用）
      *
      * 頁面沒有糾正面板元素（舊模板）時不啟用；伺服器不支援時由 serverCapabilities 擋住。
      */
@@ -687,7 +687,7 @@
 
         const self = this;
         const getInput = function() {
-            return feedbackModules.Utils.safeQuerySelector('#combinedFeedbackText');
+            return feedbackModules.Utils.safeQuerySelector('#interruptInput');
         };
         this.interruptManager = new feedbackModules.InterruptManager({
             send: function(message) {
@@ -711,6 +711,7 @@
                 self.webSocketManager.requestSessionStatus();
             }
         });
+        view.bind(function() { self.interruptManager.submit(); });
     };
 
     /**
@@ -867,8 +868,8 @@
         this.uiManager.setFeedbackState(window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_SUBMITTED);
         this.uiManager.setLastSubmissionTime(Date.now());
 
-        // AI 開始工作：輸入框改作糾正之用（伺服器不支援時 isInterruptMode 為 false，維持原行為）
-        if (this.interruptManager && this.uiManager.isInterruptMode()) {
+        // AI 開始工作：顯示糾正面板（伺服器不支援糾正時維持原行為）
+        if (this.interruptManager && this.serverCapabilities.interrupt === true) {
             this.interruptManager.onFeedbackDelivered();
         }
 
@@ -1207,9 +1208,6 @@
 
         // 能力協商：舊版伺服器沒有 capabilities，視為不支援撤回窗口與糾正
         this.serverCapabilities = statusInfo.capabilities || {};
-        if (this.uiManager) {
-            this.uiManager.setInterruptEnabled(this.serverCapabilities.interrupt === true);
-        }
 
         // 撤回窗口：伺服器還扣留著回饋（重新整理、斷線重連後）就恢復倒數條。
         // 這段時間伺服器狀態仍是 waiting，但回饋其實已經提交，不能當成「等待使用者回饋」
@@ -1263,13 +1261,6 @@
      */
     FeedbackApp.prototype.submitFeedback = function(submissionMethod) {
         console.log('📤 嘗試提交回饋...');
-
-        // AI 還在工作（回饋已送達）時，同一個按鈕與快捷鍵用來發送糾正；自動提交不會走到這裡
-        if (submissionMethod !== 'auto' && this.interruptManager && this.uiManager &&
-            this.uiManager.isInterruptMode()) {
-            this.interruptManager.submit();
-            return;
-        }
 
         // 檢查是否可以提交回饋
         if (!this.canSubmitFeedback()) {
@@ -1417,13 +1408,9 @@
             const success = this.webSocketManager.send(message);
 
             if (success) {
-                // 重置表單狀態但保留文字內容
+                // 重置表單狀態；文字與圖片都先留著，等下一個會話開始時才由 clearFeedback 一併清掉
                 if (this.uiManager) {
                     this.uiManager.resetFeedbackForm(false);  // false 表示不清空文字
-                }
-                // 只清空圖片
-                if (this.imageHandler) {
-                    this.imageHandler.clearImages();
                 }
                 console.log('📤 回饋已發送，等待服務器確認...');
             } else {
@@ -1490,12 +1477,8 @@
      *
      * 上一輪回饋已送出（或正在送出、在撤回窗口內）時，輸入框裡留的是已送出的內容，要清掉；
      * 還在等待狀態表示使用者可能寫到一半，AI 重試呼叫產生的新會話不能把草稿洗掉。
-     * 糾正模式下輸入框裡是使用者正在寫的糾正（已送出的原文在回饋送達時就清掉了），同樣要保留。
      */
     FeedbackApp.prototype.shouldClearFeedbackOnNewSession = function() {
-        if (this.uiManager && this.uiManager.isInterruptMode()) {
-            return false;
-        }
         const state = this.uiManager ? this.uiManager.getFeedbackState() : null;
         const constants = window.MCPFeedback.Utils.CONSTANTS;
         return state === constants.FEEDBACK_SUBMITTED || state === constants.FEEDBACK_PROCESSING ||

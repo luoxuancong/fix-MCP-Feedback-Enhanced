@@ -1471,13 +1471,22 @@ h3.combined-section-title {
     gap: 8px;
 }
 
-/* AI 工作期間的糾正面板：說明送達時機，並列出已發送的糾正 */
+/* AI 工作期間的糾正面板：說明送達時機、列出已發送的糾正，並提供獨立的糾正輸入框 */
 .interrupt-panel {
     margin-bottom: 12px;
     padding: 10px 14px;
     border: 1px solid var(--border-color);
+    /* 警告色左邊框，與下方一般的回饋區分開 */
+    border-left: 3px solid var(--warning-color);
     border-radius: 8px;
     background: var(--bg-secondary);
+}
+
+.interrupt-title {
+    margin-bottom: 4px;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--warning-color);
 }
 
 .interrupt-hint {
@@ -1553,6 +1562,24 @@ h3.combined-section-title {
     background: var(--surface-color);
 }
 
+/* 糾正輸入框：與下方的回饋輸入框分開，高度緊湊 */
+.interrupt-compose {
+    display: flex;
+    align-items: flex-end;
+    gap: 8px;
+    margin-top: 10px;
+}
+
+.interrupt-input {
+    flex: 1;
+    min-width: 0;
+    min-height: 64px;
+}
+
+.interrupt-send-btn {
+    flex-shrink: 0;
+}
+
 @media (max-width: 768px) {
     .pending-send-bar {
         flex-direction: column;
@@ -1561,6 +1588,11 @@ h3.combined-section-title {
 
     .pending-send-actions {
         justify-content: flex-end;
+    }
+
+    .interrupt-compose {
+        flex-direction: column;
+        align-items: stretch;
     }
 }
 

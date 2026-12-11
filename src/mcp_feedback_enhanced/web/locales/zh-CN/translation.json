@@ -125,7 +125,6 @@
         "processing": "处理中...",
         "submitted": "已提交",
         "pendingSend": "等待送出...",
-        "sendInterrupt": "发送纠正",
         "close": "关闭"
     },
     "pendingSend": {
@@ -139,7 +138,9 @@
         "alreadyPending": "反馈正在等待送出，要修改请先点「撤回修改」"
     },
     "interrupt": {
-        "placeholder": "AI 还在工作。想让它改变做法？在这里输入纠正，AI 下一次执行工具时会收到。",
+        "title": "纠正 AI",
+        "placeholder": "AI 还在工作。想让它改变做法？在这里输入纠正，AI 下一次执行工具时会收到（Ctrl+Enter/Cmd+Enter 发送）。",
+        "send": "发送纠正",
         "hintHook": "纠正会在 AI 下一次执行工具（读写文件、执行命令等）之前送达；无法打断它正在生成的内容或正在执行的长时间命令。",
         "hintNoHook": "尚未安装插话 hook：纠正会在 AI 下一次调用 interactive_feedback 时才送达。",
         "empty": "请输入要发送的纠正内容",
@@ -147,6 +148,7 @@
         "tooMany": "还有太多纠正尚未送达，请稍后再发",
         "notSubmitted": "目前还不能发送纠正，请等反馈送出后再试",
         "posted": "纠正已记下，等待送达 AI",
+        "draftDiscarded": "本轮已结束，未发送的纠正已清除",
         "revoke": "撤销",
         "revoked": "纠正已撤销",
         "revokeTooLate": "来不及撤销：AI 已经收到这条纠正",

@@ -125,7 +125,6 @@
         "processing": "Processing...",
         "submitted": "Submitted",
         "pendingSend": "Sending soon...",
-        "sendInterrupt": "Send correction",
         "close": "Close"
     },
     "pendingSend": {
@@ -139,7 +138,9 @@
         "alreadyPending": "Feedback is waiting to be sent. Click \"Retract\" first if you want to edit it"
     },
     "interrupt": {
-        "placeholder": "The AI is still working. Want it to change course? Type a correction here, it will receive it before its next tool call.",
+        "title": "Correct the AI",
+        "placeholder": "The AI is still working. Want it to change course? Type a correction here, it will receive it before its next tool call (Ctrl+Enter/Cmd+Enter to send).",
+        "send": "Send correction",
         "hintHook": "Corrections are delivered right before the AI's next tool call (reading or writing files, running commands, and so on). They cannot interrupt text it is generating or a long-running command.",
         "hintNoHook": "The interrupt hook is not installed: corrections are only delivered the next time the AI calls interactive_feedback.",
         "empty": "Enter the correction you want to send",
@@ -147,6 +148,7 @@
         "tooMany": "Too many corrections are still waiting to be delivered, try again shortly",
         "notSubmitted": "A correction cannot be sent yet, wait until your feedback has been delivered",
         "posted": "Correction saved, waiting for the AI to receive it",
+        "draftDiscarded": "This round has ended, the unsent correction was cleared",
         "revoke": "Revoke",
         "revoked": "Correction revoked",
         "revokeTooLate": "Too late: the AI has already received this correction",
