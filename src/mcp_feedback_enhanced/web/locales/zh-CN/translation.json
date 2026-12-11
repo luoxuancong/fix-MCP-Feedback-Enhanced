@@ -110,6 +110,10 @@
             "title": "反馈已提交",
             "message": "等待下次 MCP 调用"
         },
+        "pendingSend": {
+            "title": "反馈待送出",
+            "message": "撤回窗口内，可撤回修改"
+        },
         "completed": {
             "title": "已完成"
         }
@@ -120,7 +124,46 @@
         "submit": "✅ 提交反馈",
         "processing": "处理中...",
         "submitted": "已提交",
+        "pendingSend": "等待送出...",
+        "sendInterrupt": "发送纠正",
         "close": "关闭"
+    },
+    "pendingSend": {
+        "countdown": "反馈将在 {seconds} 秒后送出",
+        "sending": "正在送出...",
+        "retract": "撤回修改",
+        "sendNow": "立即送出",
+        "retracted": "已撤回，内容已放回输入框，可以修改后重新提交",
+        "retractedReload": "已撤回，文字已放回输入框；图片需要重新添加",
+        "tooLate": "反馈已经送出，无法撤回",
+        "alreadyPending": "反馈正在等待送出，要修改请先点「撤回修改」"
+    },
+    "interrupt": {
+        "placeholder": "AI 还在工作。想让它改变做法？在这里输入纠正，AI 下一次执行工具时会收到。",
+        "hintHook": "纠正会在 AI 下一次执行工具（读写文件、执行命令等）之前送达；无法打断它正在生成的内容或正在执行的长时间命令。",
+        "hintNoHook": "尚未安装插话 hook：纠正会在 AI 下一次调用 interactive_feedback 时才送达。",
+        "empty": "请输入要发送的纠正内容",
+        "tooLong": "纠正内容太长，请精简后再发送",
+        "tooMany": "还有太多纠正尚未送达，请稍后再发",
+        "notSubmitted": "目前还不能发送纠正，请等反馈送出后再试",
+        "posted": "纠正已记下，等待送达 AI",
+        "revoke": "撤销",
+        "revoked": "纠正已撤销",
+        "revokeTooLate": "来不及撤销：AI 已经收到这条纠正",
+        "revokeGone": "这条纠正已不在待送达列表中",
+        "status": {
+            "pending": "待送达",
+            "consumed": "AI 已收到",
+            "fallback": "已随本次调用补发给 AI",
+            "revoked": "已撤销",
+            "expired": "已过期，未送达",
+            "missing": "状态未知"
+        }
+    },
+    "retractWindow": {
+        "title": "撤回窗口",
+        "label": "撤回窗口时间（秒）",
+        "description": "提交反馈后先等待这段时间才真正送给 AI，期间可以撤回修改。设为 0 表示关闭，提交后立即送出；自动提交不受影响"
     },
     "sessionTimeout": {
         "triggered": "会话已超时，程序即将关闭",
@@ -476,6 +519,9 @@
         "timeout": "会话已超时",
         "cleaned": "会话已清理",
         "feedbackSubmitted": "反馈已成功提交",
+        "feedbackPending": "反馈已进入撤回窗口",
+        "feedbackRetracted": "已撤回反馈",
+        "feedbackNotPending": "没有待送出的反馈",
         "userMessageRecorded": "用户消息已记录",
         "historySaved": "会话历史已保存（{count} 个会话）",
         "historyLoaded": "会话历史已载入"

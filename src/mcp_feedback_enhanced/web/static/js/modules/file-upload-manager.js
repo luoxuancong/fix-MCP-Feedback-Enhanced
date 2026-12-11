@@ -529,6 +529,15 @@
     };
 
     /**
+     * 恢復一組檔案：撤回待送出的回饋時，把原本的圖片放回上傳區
+     */
+    FileUploadManager.prototype.restoreFiles = function(files) {
+        this.files = files.slice();
+        this.updateAllPreviews();
+        console.log('♻️ 已恢復', this.files.length, '個檔案');
+    };
+
+    /**
      * 清理資源
      */
     FileUploadManager.prototype.cleanup = function() {

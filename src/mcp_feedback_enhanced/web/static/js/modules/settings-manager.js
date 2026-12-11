@@ -58,7 +58,9 @@
             combinedFeedbackTextHeight: 150, // combinedFeedbackText textarea 的高度（px）
             // 會話超時設定
             sessionTimeoutEnabled: false,  // 預設關閉
-            sessionTimeoutSeconds: 3600    // 預設 1 小時（秒）
+            sessionTimeoutSeconds: 3600,   // 預設 1 小時（秒）
+            // 撤回窗口：提交後先扣留幾秒才真正送給 AI，期間可撤回修改；0 表示關閉
+            retractWindowSeconds: 5
         };
 
         // 當前設定
@@ -436,6 +438,9 @@
 
         // 應用會話超時設定
         this.applySessionTimeoutSettings();
+
+        // 應用撤回窗口設定
+        this.applyRetractWindowSettings();
     };
 
     /**
@@ -636,6 +641,16 @@
             enabled: this.currentSettings.sessionTimeoutEnabled,
             seconds: this.currentSettings.sessionTimeoutSeconds
         });
+    };
+
+    /**
+     * 應用撤回窗口設定
+     */
+    SettingsManager.prototype.applyRetractWindowSettings = function() {
+        const retractWindowSeconds = Utils.safeQuerySelector('#retractWindowSeconds');
+        if (retractWindowSeconds) {
+            retractWindowSeconds.value = this.currentSettings.retractWindowSeconds;
+        }
     };
 
     /**
@@ -985,6 +1000,20 @@
                         }
                     });
                 }
+            });
+        }
+
+        // 撤回窗口時間：0 表示關閉，上限與伺服器端一致（30 秒）
+        const retractWindowSeconds = Utils.safeQuerySelector('#retractWindowSeconds');
+        if (retractWindowSeconds) {
+            retractWindowSeconds.addEventListener('change', function(e) {
+                const seconds = parseInt(e.target.value, 10);
+                const value = isNaN(seconds) ?
+                    self.defaultSettings.retractWindowSeconds :
+                    Math.min(Math.max(seconds, 0), 30);
+                e.target.value = value;
+                self.set('retractWindowSeconds', value);
+                console.log('撤回窗口時間已更新:', value, '秒');
             });
         }
 

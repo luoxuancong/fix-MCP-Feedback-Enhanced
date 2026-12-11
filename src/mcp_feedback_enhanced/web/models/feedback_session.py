@@ -24,6 +24,7 @@ from ...debug import web_debug_log as debug_log
 from ...utils.error_handler import ErrorHandler, ErrorType
 from ...utils.resource_manager import get_resource_manager
 from ..constants import get_message_code
+from ..utils import interrupt_inbox
 
 
 class SessionStatus(Enum):
@@ -76,6 +77,14 @@ CLIENT_DISCONNECT_GRACE_SECONDS = 75
 # 取 5 分钟：AI 可能正在处理长命令或遇到断线重试，30 秒就提示「未续调」太早，
 # 容易让用户误以为对话已结束。
 RESUME_OVERDUE_SECONDS = 300
+
+# 撤回窗口（秒）的上限。提交后回馈先在服务端扣留一小段时间，期间用户可以撤回、
+# 修改后重发，或点「立即送达」（见 submit_feedback）。前端传来的值超出
+# 0..上限一律按 0（立即送达）处理，避免异常参数把回馈无限期扣在服务端。
+RETRACT_WINDOW_MAX_SECONDS = 30
+
+# 会话里最多记住多少条用户在 AI 干活期间发来的插话（页面据此显示送达状态）
+INTERRUPT_HISTORY_LIMIT = 20
 
 
 class SoftTimeoutError(TimeoutError):
@@ -157,6 +166,13 @@ class WebFeedbackSession:
         self.resume_overdue_at: float | None = None
         self.soft_timeout_count = 0
         self._resume_watch_token = 0
+        # 撤回窗口：用户点了提交、但还没送达 AI 的回馈。窗口内可撤回或立即送达，
+        # 到期由计时器写入（见 submit_feedback）。两个字段都在 _outcome_lock 内读写。
+        self.pending_send: dict[str, Any] | None = None
+        self._pending_send_timer: threading.Timer | None = None
+        # AI 干活期间（回馈已提交后）用户发来的插话：id、text、created_at；
+        # 送达状态存在收件箱的文件名里，随用随查（见 get_interrupt_infos）
+        self.interrupts: list[dict[str, Any]] = []
         # 序列化「回饋提交」與「放棄等待」兩種結果的決定：submit_feedback 的寫入、
         # 計時器回呼的放棄、wait_for_feedback 的讀取都在此 lock 內，避免回呼
         # 在提交寫到一半時插入，讓等待端拿到文字有了、圖片還沒的半套回饋。
@@ -252,10 +268,13 @@ class WebFeedbackSession:
 
         提交发生在两次 interactive_feedback 调用之间时（上一轮等待刚结束、
         下一轮还没开始），回馈会留在本会话里。下一次调用必须先取走它，
-        不能新建会话，否则回馈会连同旧会话一起丢失。
+        不能新建会话，否则回馈会连同旧会话一起丢失。撤回窗口内的待送达回馈同理：
+        到期后它就是正式回馈，新建会话会把它的计时器一并取消，内容随之丢失。
         """
         with self._outcome_lock:
-            return self.feedback_result is not None and not self.feedback_delivered
+            return self.pending_send is not None or (
+                self.feedback_result is not None and not self.feedback_delivered
+            )
 
     def is_waiting_for_feedback(self) -> bool:
         """会话是否仍然有效且在等用户回复，即下一次调用可以沿用它"""
@@ -361,6 +380,29 @@ class WebFeedbackSession:
             # 软超时返回后 AI 迟迟没有重新调用：页面显示「AI 暂未重新发起等待」提示条
             "resume_overdue": self.resume_overdue_at is not None,
             "resume_overdue_at": self.resume_overdue_at,
+            # 撤回窗口内的待送达回馈（没有则为 None）；页面据此显示倒计时与撤回按钮，
+            # 刷新页面或断线重连后也靠它恢复
+            "pending_send": self._pending_send_info(),
+            # 服务端支持的新功能：页面据此决定是否启用对应界面。旧版服务端没有这个
+            # 字段，页面就按旧行为（提交即送达、已提交后不能再输入）处理
+            "capabilities": {"retract_window": True, "interrupt": True},
+            # AI 干活期间用户发来的插话及其送达状态；hook 是否装好决定页面怎么提示
+            "interrupts": self.get_interrupt_infos(),
+            "interrupt_hook_installed": self._interrupt_hook_installed(),
+        }
+
+    def _pending_send_info(self) -> dict[str, Any] | None:
+        """撤回窗口内的待送达状态；没有待送达回馈时为 None
+
+        给页面的是「还剩多少秒」而不是到期时刻：页面按自己的时钟倒计时，
+        浏览器与服务端的时钟差（远程访问时）不会影响显示。
+        """
+        pending = self.pending_send  # 引用赋值是原子的，字典建好后不再修改
+        if pending is None:
+            return None
+        return {
+            "window": pending["window"],
+            "remaining": max(0.0, pending["deadline"] - time.monotonic()),
         }
 
     def is_active(self) -> bool:
@@ -512,7 +554,11 @@ class WebFeedbackSession:
 
             def timeout_handler():
                 with self._outcome_lock:
-                    if self.feedback_completed.is_set():
+                    # 撤回窗口內的回饋馬上就會送達：以回饋為準，不判超時
+                    if (
+                        self.feedback_completed.is_set()
+                        or self.pending_send is not None
+                    ):
                         return
                     debug_log(f"用戶設定的超時已到: {self.session_id}")
                     self.status = SessionStatus.TIMEOUT
@@ -549,9 +595,11 @@ class WebFeedbackSession:
             # Timer.cancel() 攔不住已開始執行的回呼：在 lock 內以身分比對確認
             # 這個計時器仍是現役的；被重連或清理取消過的就直接作廢。
             with self._outcome_lock:
+                # 撤回窗口內的回饋馬上就會送達：使用者關頁面不影響它，以回饋為準
                 if (
                     self.disconnect_timer is not timer
                     or self.feedback_completed.is_set()
+                    or self.pending_send is not None
                 ):
                     return
                 self.disconnect_timer = None
@@ -624,6 +672,18 @@ class WebFeedbackSession:
 
             completed = await loop.run_in_executor(None, wait_in_thread)
 
+            if not completed:
+                # 等待窗口剛好在撤回窗口內結束：多等到待送達的回饋送達，
+                # 否則使用者剛點下的提交會被當成「沒有回覆」丟掉
+                grace = self._pending_send_remaining()
+                if grace is not None:
+                    debug_log(
+                        f"會話 {self.session_id} 等待窗口結束時回饋仍在撤回窗口內"
+                    )
+                    completed = await loop.run_in_executor(
+                        None, lambda: self.feedback_completed.wait(grace + 2)
+                    )
+
             if completed:
                 # 未收到回饋就被叫醒：使用者設定的超時、使用者關閉了介面，或會話被
                 # 過期／記憶體壓力／手動清理叫醒。在 lock 內讀：提交是原子寫入，
@@ -682,6 +742,7 @@ class WebFeedbackSession:
         feedback: str,
         images: list[dict[str, Any]],
         settings: dict[str, Any] | None = None,
+        retract_window: float = 0,
     ):
         """
         提交回饋和圖片
@@ -690,80 +751,390 @@ class WebFeedbackSession:
             feedback: 文字回饋
             images: 圖片列表
             settings: 圖片設定（可選）
+            retract_window: 撤回窗口（秒）。大於 0 時回饋先扣留在服務端，窗口內可撤回
+                （retract_pending_send）或立即送達（flush_pending_send），到期自動送達；
+                0（預設）、負數、非數字或超過 RETRACT_WINDOW_MAX_SECONDS 都按立即送達
+                處理，與舊版頁面的行為一致
         """
+        window = self._normalize_retract_window(retract_window)
+        if window > 0:
+            await self._begin_pending_send(feedback, images, settings, window)
+            return
+
         # 整段寫入在 outcome lock 內原子完成：等待端要嘛看到完整回饋，
         # 要嘛什麼都沒看到，不會拿到文字有了、圖片還沒處理完的半套。
         with self._outcome_lock:
-            # 已收過回饋（重新整理後再送、快捷鍵重送）：等待端只會讀第一次，
-            # 再寫只會讓伺服器端的回饋與 AI 拿到的不一致，所以整筆忽略。
-            # TIMEOUT 不在此列：寬限回呼寫成 TIMEOUT 後才送達的回饋仍以回饋為準（#162）
-            already_submitted = (
-                self.feedback_result is not None
-                or self.status == SessionStatus.COMPLETED
-            )
-            if not already_submitted:
-                # 先設置設定，再處理圖片（因為處理圖片時需要用到設定）
-                self.settings = settings or {}
-                self.images = self._process_images(images)
-                self.feedback_result = feedback
+            committed = self._store_feedback_locked(feedback, images, settings)
 
-                # 等待中 →（進行中）→ 已提交反饋：沒有程式把會話推到 ACTIVE，
-                # 所以從 WAITING 提交時先走一步 ACTIVE，照單向流轉進入 FEEDBACK_SUBMITTED
-                if self.status == SessionStatus.WAITING:
-                    self.next_step()
-                self.next_step("已送出回饋，等待下次 MCP 呼叫")
-
-                self.feedback_completed.set()
-
-        if already_submitted:
-            debug_log(f"會話 {self.session_id} 已收過回饋，忽略重複提交")
-            if self.websocket:
-                try:
-                    await self.websocket.send_json(
-                        {
-                            "type": "notification",
-                            "code": self.get_message_code(
-                                "SESSION_FEEDBACK_ALREADY_SUBMITTED"
-                            ),
-                            "severity": "warning",
-                            "status": self.status.value,
-                        }
-                    )
-                except Exception as e:
-                    debug_log(f"發送重複提交通知失敗: {e}")
+        if not committed:
+            await self._notify_already_submitted()
             return
 
         # 發送反饋已收到的消息給前端
-        if self.websocket:
-            try:
-                await self.websocket.send_json(
-                    {
-                        "type": "notification",
-                        "code": self.get_message_code("FEEDBACK_SUBMITTED"),
-                        "severity": "success",
-                        "status": self.status.value,
-                    }
-                )
-
-                # 檢查是否為桌面模式，如果是則立即關閉桌面應用程式
-                if os.environ.get("MCP_DESKTOP_MODE", "").lower() == "true":
-                    debug_log("桌面模式：反饋提交後立即關閉桌面應用程式")
-
-                    # 立即關閉桌面應用程式，無延遲
-                    try:
-                        # 延遲匯入：web/main.py 匯入本模組，頂層匯入會循環
-                        from ..main import get_web_ui_manager  # noqa: PLC0415
-
-                        manager = get_web_ui_manager()
-                        manager.close_desktop_app()
-                        debug_log("桌面應用程式立即關閉成功")
-                    except Exception as close_error:
-                        debug_log(f"立即關閉桌面應用程式失敗: {close_error}")
-
-            except Exception as e:
-                debug_log(f"發送反饋確認失敗: {e}")
+        await self._notify_feedback_submitted()
 
         # 重構：不再自動關閉 WebSocket，保持連接以支援頁面持久性
+
+    @staticmethod
+    def _normalize_retract_window(value: Any) -> float:
+        """把前端傳來的撤回窗口規範成 0 或 (0, RETRACT_WINDOW_MAX_SECONDS] 內的秒數"""
+        try:
+            window = float(value)
+        except (TypeError, ValueError):
+            return 0.0
+        # NaN 與無窮大在這個比較裡都不成立，一併歸 0
+        if not 0 < window <= RETRACT_WINDOW_MAX_SECONDS:
+            return 0.0
+        return window
+
+    def _already_submitted_locked(self) -> bool:
+        """是否已有回饋、或已有回饋在撤回窗口內等待送達；呼叫端必須持有 _outcome_lock
+
+        已收過回饋（重新整理後再送、快捷鍵重送）：等待端只會讀第一次，
+        再寫只會讓伺服器端的回饋與 AI 拿到的不一致，所以整筆忽略。
+        TIMEOUT 不在此列：寬限回呼寫成 TIMEOUT 後才送達的回饋仍以回饋為準（#162）
+        """
+        return (
+            self.pending_send is not None
+            or self.feedback_result is not None
+            or self.status == SessionStatus.COMPLETED
+        )
+
+    def _finish_commit_locked(self, feedback: str) -> None:
+        """設定與圖片都已寫入會話後：記下回饋、推進狀態、叫醒等待端
+
+        呼叫端必須持有 _outcome_lock，且已確認沒有重複提交。
+        """
+        self.feedback_result = feedback
+
+        # 等待中 →（進行中）→ 已提交反饋：沒有程式把會話推到 ACTIVE，
+        # 所以從 WAITING 提交時先走一步 ACTIVE，照單向流轉進入 FEEDBACK_SUBMITTED
+        if self.status == SessionStatus.WAITING:
+            self.next_step()
+        self.next_step("已送出回饋，等待下次 MCP 呼叫")
+
+        self.feedback_completed.set()
+
+    def _store_feedback_locked(
+        self,
+        feedback: str,
+        images: list[dict[str, Any]],
+        settings: dict[str, Any] | None,
+    ) -> bool:
+        """立即送達：處理圖片並寫進會話；呼叫端必須持有 _outcome_lock
+
+        Returns:
+            False 表示已收過回饋，本次整筆忽略
+        """
+        if self._already_submitted_locked():
+            return False
+        # 先設置設定，再處理圖片（因為處理圖片時需要用到設定）
+        self.settings = settings or {}
+        self.images = self._process_images(images)
+        self._finish_commit_locked(feedback)
+        return True
+
+    async def _begin_pending_send(
+        self,
+        feedback: str,
+        images: list[dict[str, Any]],
+        settings: dict[str, Any] | None,
+        window: float,
+    ) -> None:
+        """進入撤回窗口：回饋暫存在服務端，到期由計時器送達
+
+        窗口內會話的狀態、結果都不動，等待端看不到這份回饋；撤回就是把它丟掉。
+        """
+        with self._outcome_lock:
+            duplicate = self._already_submitted_locked()
+            if not duplicate:
+                settings = settings or {}
+                # 令牌用來區分「這一輪」窗口：撤回後重發時，舊計時器即使已開始執行，
+                # 也認得出自己已經作廢（Timer.cancel() 攔不住已開始執行的回呼）
+                token = object()
+                timer = threading.Timer(
+                    window, self._on_pending_send_due, args=(token,)
+                )
+                timer.daemon = True
+                self.pending_send = {
+                    "token": token,
+                    "feedback": feedback,
+                    # 圖片在這裡就處理好：到期時不再有可能失敗的步驟
+                    "images": self._process_images(images, settings),
+                    "settings": settings,
+                    "window": window,
+                    "deadline": time.monotonic() + window,
+                }
+                self._pending_send_timer = timer
+                timer.start()
+
+        if duplicate:
+            await self._notify_already_submitted()
+            return
+
+        debug_log(f"會話 {self.session_id} 進入撤回窗口 {window:g} 秒")
+        await self._send_json(
+            {
+                **self._notification("SESSION_FEEDBACK_PENDING", "info"),
+                "pending_send": self._pending_send_info(),
+            }
+        )
+
+    def _on_pending_send_due(self, token: object) -> None:
+        """撤回窗口到期（計時器執行緒）：把待送達回饋寫進會話並通知頁面"""
+        try:
+            with self._outcome_lock:
+                pending = self.pending_send
+                # 窗口已被撤回、立即送達或隨會話清理作廢：以令牌確認這一輪仍是現役
+                if pending is None or pending["token"] is not token:
+                    return
+                committed = self._commit_pending_locked(pending)
+            if committed:
+                debug_log(f"會話 {self.session_id} 撤回窗口到期，回饋已送達")
+                self._notify_feedback_submitted_threadsafe()
+        except Exception as e:
+            debug_log(f"撤回窗口到期處理失敗: {e}")
+
+    def _commit_pending_locked(self, pending: dict[str, Any]) -> bool:
+        """把待送達回饋正式寫進會話，窗口隨之結束；呼叫端必須持有 _outcome_lock
+
+        Returns:
+            是否寫入；False 表示窗口期間會話已有回饋（窗口內的重複提交都被拒絕，
+            正常不會發生，只作防禦）
+        """
+        self.pending_send = None
+        self._pending_send_timer = None
+        if self._already_submitted_locked():
+            return False
+        # 圖片在進入窗口時已按待送達回饋自己帶的設定處理好，這裡直接寫入
+        self.settings = pending["settings"]
+        self.images = pending["images"]
+        self._finish_commit_locked(pending["feedback"])
+        return True
+
+    def _take_pending_send(self) -> dict[str, Any] | None:
+        """取走（丟棄）撤回窗口內的待送達回饋並取消計時器
+
+        Returns:
+            被取走的待送達回饋；此前沒有待送達回饋時為 None
+        """
+        with self._outcome_lock:
+            timer = self._pending_send_timer
+            pending = self.pending_send
+            self.pending_send = None
+            self._pending_send_timer = None
+        if timer:
+            timer.cancel()
+        return pending
+
+    def _discard_pending_send(self) -> bool:
+        """丟棄撤回窗口內的待送達回饋並取消計時器
+
+        Returns:
+            此前是否存在待送達回饋
+        """
+        return self._take_pending_send() is not None
+
+    def _pending_send_remaining(self) -> float | None:
+        """待送達回饋還剩多少秒到期；沒有待送達回饋時為 None"""
+        pending = self.pending_send
+        if pending is None:
+            return None
+        return max(0.0, float(pending["deadline"]) - time.monotonic())
+
+    async def retract_pending_send(self) -> bool:
+        """撤回窗口內的回饋：取消計時器、回饋不送達，頁面可以修改後重發
+
+        Returns:
+            是否撤回成功；False 表示已經沒有待送達回饋（已送達、已撤回或會話已結束）
+        """
+        pending = self._take_pending_send()
+        if pending is None:
+            await self._send_json(
+                self._notification("SESSION_FEEDBACK_NOT_PENDING", "warning")
+            )
+            return False
+        debug_log(f"會話 {self.session_id} 待送達回饋已撤回")
+        await self._send_json(
+            {
+                **self._notification("SESSION_FEEDBACK_RETRACTED", "success"),
+                # 帶回被撤回的文字：頁面在窗口期間重新整理過、本地沒有草稿時也能放回輸入框。
+                # 圖片只存在原頁面的記憶體裡，重新整理後無法找回
+                "feedback": pending["feedback"],
+            }
+        )
+        return True
+
+    async def flush_pending_send(self) -> bool:
+        """立即送達撤回窗口內的回饋，不再等到期
+
+        Returns:
+            是否送達成功；False 表示已經沒有待送達回饋
+        """
+        with self._outcome_lock:
+            pending = self.pending_send
+            timer = self._pending_send_timer
+            committed = (
+                self._commit_pending_locked(pending) if pending is not None else False
+            )
+        if timer:
+            timer.cancel()
+
+        if pending is None:
+            await self._send_json(
+                self._notification("SESSION_FEEDBACK_NOT_PENDING", "warning")
+            )
+            return False
+        if committed:
+            debug_log(f"會話 {self.session_id} 待送達回饋已立即送達")
+            await self._notify_feedback_submitted()
+        return committed
+
+    def post_interrupt(self, text: str) -> dict[str, Any]:
+        """AI 干活期間用戶發來的糾正：放進收件箱，由 hook 在 AI 下一次工具調用時送達
+
+        只在回饋已經交給 AI 之後接受（FEEDBACK_SUBMITTED）：等待中的會話，用戶應當
+        直接提交回饋；會話已結束的，糾正沒有對象可送。
+
+        Returns:
+            新插話的信息：id、text、created_at
+
+        Raises:
+            InterruptRejected: not_submitted（時機不對）、empty、too_long、too_many
+        """
+        if self._cleanup_done or self.status != SessionStatus.FEEDBACK_SUBMITTED:
+            raise interrupt_inbox.InterruptRejected("not_submitted")
+        item = interrupt_inbox.post_interrupt(
+            self.project_directory, text, self.session_id
+        )
+        self._remember_interrupts([item])
+        return item
+
+    def revoke_interrupt(self, item_id: str) -> str:
+        """撤銷一條還沒送達的插話；返回它最終的狀態（revoked 表示撤銷成功）"""
+        return interrupt_inbox.revoke(self.project_directory, item_id)
+
+    def adopt_fallback_interrupts(self, items: list[dict[str, Any]]) -> None:
+        """AI 重新調用時補發了插話：記進本會話，頁面據此顯示「已隨本次調用補發」"""
+        self._remember_interrupts(items)
+
+    def _remember_interrupts(self, items: list[dict[str, Any]]) -> None:
+        self.interrupts.extend(items)
+        del self.interrupts[:-INTERRUPT_HISTORY_LIMIT]
+
+    def get_interrupt_infos(self) -> list[dict[str, Any]]:
+        """本會話裡用戶發過的插話及其當前送達狀態（頁面據此顯示「待送達 / AI 已收到」）"""
+        interrupts = list(self.interrupts)
+        if not interrupts:
+            return []
+        statuses = interrupt_inbox.get_statuses(
+            self.project_directory, [item["id"] for item in interrupts]
+        )
+        return [
+            {**item, "status": statuses.get(item["id"], interrupt_inbox.STATUS_MISSING)}
+            for item in interrupts
+        ]
+
+    def _interrupt_hook_installed(self) -> bool | None:
+        """插話 hook 是否已安裝；只在頁面用得上的「AI 干活中」才檢查，其餘狀態為 None"""
+        if self.status != SessionStatus.FEEDBACK_SUBMITTED:
+            return None
+        return interrupt_inbox.is_hook_installed(self.project_directory)
+
+    def _notification(self, key: str, severity: str) -> dict[str, Any]:
+        """給頁面的通知消息：code 由前端翻成對應文案"""
+        return {
+            "type": "notification",
+            "code": self.get_message_code(key),
+            "severity": severity,
+            "status": self.status.value,
+        }
+
+    async def _send_json(self, message: dict[str, Any]) -> bool:
+        """向頁面發一條消息；頁面沒連上或發送失敗都不影響會話，只回報是否發出"""
+        if not self.websocket:
+            return False
+        try:
+            await self.websocket.send_json(message)
+        except Exception as e:
+            debug_log(f"發送消息失敗: {e}")
+            return False
+        return True
+
+    def _push_json_threadsafe(self, message: dict[str, Any]) -> bool:
+        """從任意執行緒把消息排進 uvicorn 的事件循環發給頁面，不等結果
+
+        WebSocket 歸 uvicorn 執行緒的事件循環管，計時器回呼跑在別的執行緒，
+        不能直接 await（見 WebUIManager.notify_status_threadsafe）。
+
+        Returns:
+            是否已排進隊列；頁面沒連上或服務沒起來時為 False
+        """
+        websocket = self.websocket
+        if websocket is None:
+            return False
+        try:
+            # 延遲匯入：web/main.py 匯入本模組，頂層匯入會循環
+            from ..main import get_web_ui_manager  # noqa: PLC0415
+
+            loop = get_web_ui_manager().server_loop
+        except Exception as e:
+            debug_log(f"推送消息失敗，取不到事件循環: {e}")
+            return False
+        if loop is None or loop.is_closed():
+            return False
+
+        async def send() -> None:
+            try:
+                await websocket.send_json(message)
+            except Exception as e:
+                debug_log(f"推送消息失敗: {e}")
+
+        coro = send()
+        try:
+            asyncio.run_coroutine_threadsafe(coro, loop)
+        except RuntimeError as e:
+            # 循環恰好在此刻關閉：協程沒有機會運行，主動關掉以免「從未被 await」警告
+            coro.close()
+            debug_log(f"推送消息失敗，事件循環已關閉: {e}")
+            return False
+        return True
+
+    async def _notify_already_submitted(self) -> None:
+        """告訴頁面：伺服器忽略了這次重複提交"""
+        debug_log(f"會話 {self.session_id} 已收過回饋，忽略重複提交")
+        await self._send_json(
+            self._notification("SESSION_FEEDBACK_ALREADY_SUBMITTED", "warning")
+        )
+
+    async def _notify_feedback_submitted(self) -> None:
+        """回饋已寫進會話：通知頁面，桌面模式下順便關閉桌面應用程式"""
+        if await self._send_json(self._notification("FEEDBACK_SUBMITTED", "success")):
+            self._close_desktop_app_if_needed()
+
+    def _notify_feedback_submitted_threadsafe(self) -> None:
+        """同 _notify_feedback_submitted，給計時器執行緒用（撤回窗口到期時）"""
+        if self._push_json_threadsafe(
+            self._notification("FEEDBACK_SUBMITTED", "success")
+        ):
+            self._close_desktop_app_if_needed()
+
+    def _close_desktop_app_if_needed(self) -> None:
+        """檢查是否為桌面模式，如果是則立即關閉桌面應用程式"""
+        if os.environ.get("MCP_DESKTOP_MODE", "").lower() != "true":
+            return
+        debug_log("桌面模式：反饋提交後立即關閉桌面應用程式")
+
+        # 立即關閉桌面應用程式，無延遲
+        try:
+            # 延遲匯入：web/main.py 匯入本模組，頂層匯入會循環
+            from ..main import get_web_ui_manager  # noqa: PLC0415
+
+            manager = get_web_ui_manager()
+            manager.close_desktop_app()
+            debug_log("桌面應用程式立即關閉成功")
+        except Exception as close_error:
+            debug_log(f"立即關閉桌面應用程式失敗: {close_error}")
 
     def add_user_message(self, message_data: dict[str, Any]) -> None:
         """添加用戶消息記錄"""
@@ -781,12 +1152,16 @@ class WebFeedbackSession:
             f"會話 {self.session_id} 添加用戶消息，總數: {len(self.user_messages)}"
         )
 
-    def _process_images(self, images: list[dict]) -> list[dict]:
+    def _process_images(
+        self, images: list[dict], settings: dict[str, Any] | None = None
+    ) -> list[dict]:
         """
         處理圖片數據，轉換為統一格式
 
         Args:
             images: 原始圖片數據列表
+            settings: 圖片設定；省略時用會話目前的設定（撤回窗口階段回饋還沒寫進
+                會話，要用待送達回饋自己帶的設定）
 
         Returns:
             List[dict]: 處理後的圖片數據
@@ -794,7 +1169,9 @@ class WebFeedbackSession:
         processed_images = []
 
         # 從設定中獲取圖片大小限制，如果沒有設定則使用預設值
-        size_limit = self.settings.get("image_size_limit", MAX_IMAGE_SIZE)
+        size_limit = (self.settings if settings is None else settings).get(
+            "image_size_limit", MAX_IMAGE_SIZE
+        )
 
         for img in images:
             try:
@@ -885,6 +1262,10 @@ class WebFeedbackSession:
             # 1.6. 取消斷線寬限計時器
             if self.disconnect_timer:
                 self._cancel_disconnect_timer()
+                resources_cleaned += 1
+
+            # 1.7. 取消撤回窗口：會話已結束，沒有人在等這份回饋
+            if self._discard_pending_send():
                 resources_cleaned += 1
 
             # 2. 關閉 WebSocket 連接
@@ -1036,6 +1417,10 @@ class WebFeedbackSession:
 
             if self.disconnect_timer:
                 self._cancel_disconnect_timer()
+                resources_cleaned += 1
+
+            # 1.7. 取消撤回窗口：會話已結束，沒有人在等這份回饋
+            if self._discard_pending_send():
                 resources_cleaned += 1
 
             # 2. 清理臨時數據

@@ -542,6 +542,8 @@
                 const stateMap = {
                     'waiting_for_feedback': 'waiting',
                     'processing': 'active',
+                    // 撤回窗口內回饋還沒送達 AI，伺服器端的會話狀態仍是 waiting
+                    'pending_send': 'waiting',
                     'feedback_submitted': 'feedback_submitted'
                 };
                 return stateMap[currentState] || currentState;

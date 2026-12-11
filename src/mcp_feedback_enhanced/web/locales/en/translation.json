@@ -110,6 +110,10 @@
             "title": "Submitted",
             "message": "Waiting for next MCP call"
         },
+        "pendingSend": {
+            "title": "Feedback pending",
+            "message": "Within the retract window, you can still retract it"
+        },
         "completed": {
             "title": "Completed"
         }
@@ -120,7 +124,46 @@
         "submit": "✅ Submit Feedback",
         "processing": "Processing...",
         "submitted": "Submitted",
+        "pendingSend": "Sending soon...",
+        "sendInterrupt": "Send correction",
         "close": "Close"
+    },
+    "pendingSend": {
+        "countdown": "Feedback will be sent in {seconds}s",
+        "sending": "Sending...",
+        "retract": "Retract",
+        "sendNow": "Send now",
+        "retracted": "Retracted. Your content is back in the input box, edit it and submit again",
+        "retractedReload": "Retracted. The text is back in the input box; images need to be added again",
+        "tooLate": "Already sent, it can no longer be retracted",
+        "alreadyPending": "Feedback is waiting to be sent. Click \"Retract\" first if you want to edit it"
+    },
+    "interrupt": {
+        "placeholder": "The AI is still working. Want it to change course? Type a correction here, it will receive it before its next tool call.",
+        "hintHook": "Corrections are delivered right before the AI's next tool call (reading or writing files, running commands, and so on). They cannot interrupt text it is generating or a long-running command.",
+        "hintNoHook": "The interrupt hook is not installed: corrections are only delivered the next time the AI calls interactive_feedback.",
+        "empty": "Enter the correction you want to send",
+        "tooLong": "The correction is too long, please shorten it",
+        "tooMany": "Too many corrections are still waiting to be delivered, try again shortly",
+        "notSubmitted": "A correction cannot be sent yet, wait until your feedback has been delivered",
+        "posted": "Correction saved, waiting for the AI to receive it",
+        "revoke": "Revoke",
+        "revoked": "Correction revoked",
+        "revokeTooLate": "Too late: the AI has already received this correction",
+        "revokeGone": "This correction is no longer waiting for delivery",
+        "status": {
+            "pending": "Waiting",
+            "consumed": "Received by AI",
+            "fallback": "Delivered with this call",
+            "revoked": "Revoked",
+            "expired": "Expired, not delivered",
+            "missing": "Unknown"
+        }
+    },
+    "retractWindow": {
+        "title": "Retract window",
+        "label": "Retract window (seconds)",
+        "description": "After you submit, the feedback is held for this long before it is actually sent to the AI, so you can retract and edit it. Set 0 to turn this off and send immediately. Auto-submit is not affected"
     },
     "sessionTimeout": {
         "triggered": "Session timed out, the program will close",
@@ -476,6 +519,9 @@
         "timeout": "Session timed out",
         "cleaned": "Session cleaned",
         "feedbackSubmitted": "Feedback submitted successfully",
+        "feedbackPending": "Feedback is in the retract window",
+        "feedbackRetracted": "Feedback retracted",
+        "feedbackNotPending": "No pending feedback",
         "userMessageRecorded": "User message recorded",
         "historySaved": "Session history saved ({count} sessions)",
         "historyLoaded": "Session history loaded"

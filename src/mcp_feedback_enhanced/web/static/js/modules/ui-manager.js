@@ -23,6 +23,9 @@
         this.feedbackState = Utils.CONSTANTS.FEEDBACK_WAITING;
         this.layoutMode = options.layoutMode || 'combined-vertical';
         this.lastSubmissionTime = null;
+        // 伺服器是否支援「AI 工作期間發送糾正」（由 status_update 的 capabilities 帶來）；
+        // 舊版伺服器沒有這項能力，已提交後輸入框維持禁用
+        this.interruptEnabled = false;
         
         // UI 元素
         this.connectionIndicator = null;
@@ -229,24 +232,43 @@
         ].filter(function(btn) { return btn !== null; });
 
         const self = this;
+        // 文字同時記在 data-i18n 上：切換語言時 applyTranslations 會依它重新翻譯，
+        // 不同步的話，切換語言會把「處理中」「發送糾正」等狀態文字換回「提交回饋」
+        const setLabel = function(button, key, fallback) {
+            button.setAttribute('data-i18n', key);
+            button.textContent = window.i18nManager ? window.i18nManager.t(key, fallback) : fallback;
+        };
         submitButtons.forEach(function(button) {
             if (!button) return;
 
             switch (self.feedbackState) {
                 case Utils.CONSTANTS.FEEDBACK_WAITING:
-                    button.textContent = window.i18nManager ? window.i18nManager.t('buttons.submit') : '提交回饋';
+                    setLabel(button, 'buttons.submit', '提交回饋');
                     button.className = 'btn btn-primary';
                     button.disabled = false;
                     break;
                 case Utils.CONSTANTS.FEEDBACK_PROCESSING:
-                    button.textContent = window.i18nManager ? window.i18nManager.t('buttons.processing') : '處理中...';
+                    setLabel(button, 'buttons.processing', '處理中...');
+                    button.className = 'btn btn-secondary';
+                    button.disabled = true;
+                    break;
+                case Utils.CONSTANTS.FEEDBACK_PENDING_SEND:
+                    // 撤回與立即送出的操作在待送出條上，主按鈕只表明目前狀態
+                    setLabel(button, 'buttons.pendingSend', '等待送出...');
                     button.className = 'btn btn-secondary';
                     button.disabled = true;
                     break;
                 case Utils.CONSTANTS.FEEDBACK_SUBMITTED:
-                    button.textContent = window.i18nManager ? window.i18nManager.t('buttons.submitted') : '已提交';
-                    button.className = 'btn btn-success';
-                    button.disabled = true;
+                    if (self.interruptEnabled) {
+                        // AI 還在工作：同一個輸入框與按鈕改成「發送糾正」
+                        setLabel(button, 'buttons.sendInterrupt', '發送糾正');
+                        button.className = 'btn btn-warning';
+                        button.disabled = false;
+                    } else {
+                        setLabel(button, 'buttons.submitted', '已提交');
+                        button.className = 'btn btn-success';
+                        button.disabled = true;
+                    }
                     break;
             }
         });
@@ -257,7 +279,9 @@
      */
     UIManager.prototype.updateFeedbackInputs = function() {
         const feedbackInput = Utils.safeQuerySelector('#combinedFeedbackText');
-        const canInput = this.feedbackState === Utils.CONSTANTS.FEEDBACK_WAITING;
+        // 已提交後 AI 還在工作時，輸入框留給「發送糾正」使用
+        const canInput = this.feedbackState === Utils.CONSTANTS.FEEDBACK_WAITING ||
+            this.isInterruptMode();
 
         if (feedbackInput) {
             feedbackInput.disabled = !canInput;
@@ -340,6 +364,14 @@
                 status = 'processing';
                 break;
 
+            case Utils.CONSTANTS.FEEDBACK_PENDING_SEND:
+                // 不放圖示：圖示只是狀態指示器沿用的舊慣例，新狀態用文字即可
+                icon = '';
+                title = window.i18nManager ? window.i18nManager.t('status.pendingSend.title') : '回饋待送出';
+                message = window.i18nManager ? window.i18nManager.t('status.pendingSend.message') : '撤回窗口內，可撤回修改';
+                status = 'pending-send';
+                break;
+
             case Utils.CONSTANTS.FEEDBACK_SUBMITTED:
                 const timeStr = this.lastSubmissionTime ?
                     Utils.Time.formatTimestamp(this.lastSubmissionTime, { format: 'time' }) : '';
@@ -375,7 +407,7 @@
         // 更新標題
         const titleElement = element.querySelector('.status-title');
         if (titleElement) {
-            titleElement.textContent = statusInfo.icon + ' ' + statusInfo.title;
+            titleElement.textContent = (statusInfo.icon ? statusInfo.icon + ' ' : '') + statusInfo.title;
         }
 
         // 更新訊息
@@ -510,7 +542,34 @@
             button.textContent = button.getAttribute('data-original-text') || defaultText;
         });
 
+        // 待送出與「發送糾正」狀態的按鈕、輸入框由 updateUIState 按狀態管理，
+        // 上面不能把它們重新啟用成「提交回饋」
+        if (this.feedbackState === Utils.CONSTANTS.FEEDBACK_PENDING_SEND || this.isInterruptMode()) {
+            this.updateUIState();
+        }
+
         console.log('✅ 回饋表單重置完成');
+    };
+
+    /**
+     * 設定伺服器是否支援「AI 工作期間發送糾正」；變化時立即刷新按鈕與輸入框
+     */
+    UIManager.prototype.setInterruptEnabled = function(enabled) {
+        const value = enabled === true;
+        if (this.interruptEnabled === value) {
+            return;
+        }
+        this.interruptEnabled = value;
+        this.updateUIState();
+        this.updateStatusIndicator();
+    };
+
+    /**
+     * 是否處於「發送糾正」模式：回饋已送達、AI 還在工作，且伺服器支援糾正
+     */
+    UIManager.prototype.isInterruptMode = function() {
+        return this.interruptEnabled &&
+            this.feedbackState === Utils.CONSTANTS.FEEDBACK_SUBMITTED;
     };
 
     /**

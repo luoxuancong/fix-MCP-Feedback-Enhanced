@@ -19,6 +19,7 @@ from ... import __version__
 from ...debug import web_debug_log as debug_log
 from ...i18n import get_forced_language
 from ..constants import get_message_code as get_msg_code
+from ..utils.interrupt_inbox import InterruptRejected
 
 
 if TYPE_CHECKING:
@@ -738,7 +739,52 @@ async def handle_websocket_message(manager: "WebUIManager", session, data: dict)
         feedback = data.get("feedback") or ""
         images = data.get("images", [])
         settings = data.get("settings", {})
-        await session.submit_feedback(feedback, images, settings)
+        # 撤回窗口（秒）由页面按用户设置传来；旧版页面不传，等同 0（立即送達）
+        await session.submit_feedback(
+            feedback, images, settings, retract_window=data.get("retract_window", 0)
+        )
+
+    elif message_type == "retract_feedback":
+        # 撤回窗口內的待送達回饋：取消送達，頁面把內容放回輸入框讓使用者修改後重發
+        await session.retract_pending_send()
+
+    elif message_type == "flush_feedback":
+        # 不等撤回窗口到期，立即送達
+        await session.flush_pending_send()
+
+    elif message_type == "submit_interrupt":
+        # AI 干活期間的糾正：放進收件箱，等 hook 在 AI 下一次工具調用時送達。
+        # 文字只在本服務進程內落盤，不經任何 HTTP 端點；WebSocket 連線本身已做過 Origin 校驗
+        try:
+            item = session.post_interrupt(data.get("text") or "")
+        except InterruptRejected as e:
+            await session._send_json({"type": "interrupt_rejected", "reason": e.reason})
+        else:
+            await session._send_json(
+                {
+                    "type": "interrupt_posted",
+                    "item": {**item, "status": "pending"},
+                    "interrupts": session.get_interrupt_infos(),
+                    "interrupt_hook_installed": session._interrupt_hook_installed(),
+                }
+            )
+
+    elif message_type == "revoke_interrupt":
+        # 撤銷還沒送達的糾正：來不及（AI 已收到）時如實回報最終狀態
+        result = session.revoke_interrupt(str(data.get("id") or ""))
+        await session._send_json(
+            {
+                "type": "interrupt_update",
+                "interrupts": session.get_interrupt_infos(),
+                "revoke_result": result,
+            }
+        )
+
+    elif message_type == "interrupt_status":
+        # 頁面在有待送達糾正時輕量輪詢送達狀態（不走 status_update，避免觸發整套刷新）
+        await session._send_json(
+            {"type": "interrupt_update", "interrupts": session.get_interrupt_infos()}
+        )
 
     elif message_type == "get_status":
         # 獲取會話狀態

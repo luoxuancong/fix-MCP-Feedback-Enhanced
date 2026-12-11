@@ -148,6 +148,13 @@
     };
 
     /**
+     * 恢復圖片（撤回待送出的回饋時使用）
+     */
+    ImageHandler.prototype.restoreImages = function(images) {
+        this.fileUploadManager.restoreFiles(images || []);
+    };
+
+    /**
      * 重新初始化（用於佈局模式切換）
      */
     ImageHandler.prototype.reinitialize = function(layoutMode) {

@@ -344,6 +344,8 @@
             FEEDBACK_WAITING: 'waiting_for_feedback',
             FEEDBACK_SUBMITTED: 'feedback_submitted',
             FEEDBACK_PROCESSING: 'processing',
+            // 回饋已交給伺服器、還在撤回窗口內：窗口內可撤回修改，到期才真正送達 AI
+            FEEDBACK_PENDING_SEND: 'pending_send',
 
             // 預設設定（優化後的值）
             DEFAULT_HEARTBEAT_FREQUENCY: 60000,  // 從 30 秒調整為 60 秒，減少網路負載

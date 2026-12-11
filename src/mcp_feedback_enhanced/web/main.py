@@ -33,7 +33,7 @@ from ..utils.memory_monitor import get_memory_monitor
 from .models import CleanupReason, SessionStatus, WebFeedbackSession
 from .models.feedback_session import RESUME_OVERDUE_SECONDS, TEMP_DIR, SoftTimeoutError
 from .routes import setup_routes
-from .utils import get_browser_opener
+from .utils import get_browser_opener, interrupt_inbox
 from .utils.compression_config import get_compression_manager
 from .utils.port_manager import PortManager
 
@@ -1193,6 +1193,57 @@ def _on_resume_overdue(
     )
 
 
+async def _deliver_fallback_interrupts(
+    manager: WebUIManager, session: WebFeedbackSession, project_directory: str
+) -> None:
+    """新会话刚建好：补发 AI 上一轮工作期间用户发来、hook 没能送达的插话
+
+    补发就是把插话当作用户对本次调用的回馈立即提交：这次 interactive_feedback 随即
+    返回，AI 先处理纠正。hook 没装、或 AI 工作期间一直没有调用工具时，插话靠这里送达，
+    不会因为 hook 没生效而丢掉。
+    """
+    items = interrupt_inbox.claim_pending(project_directory)
+    if not items:
+        return
+    session.adopt_fallback_interrupts(items)
+    await session.submit_feedback(
+        interrupt_inbox.format_fallback_feedback(items), [], {}
+    )
+    _log_call_event(
+        manager,
+        session,
+        f"interactive_feedback 调用开始：补发 {len(items)} 条用户在 AI 工作期间发来的插话，"
+        f"会话 {session.session_id[:8]}",
+    )
+
+
+def _append_fallback_interrupts(
+    manager: WebUIManager,
+    session: WebFeedbackSession,
+    project_directory: str,
+    result: dict,
+) -> dict:
+    """沿用已有会话时：回馈取走后，把此后才发来的插话追加在回馈文字末尾一并交给 AI
+
+    覆盖「回馈已提交、AI 还没有取走时用户又发了纠正」的间隙：这时没有新会话，
+    _deliver_fallback_interrupts 不会执行。
+    """
+    items = interrupt_inbox.claim_pending(project_directory)
+    if not items:
+        return result
+    session.adopt_fallback_interrupts(items)
+    text = result.get("interactive_feedback") or ""
+    fallback = interrupt_inbox.format_fallback_feedback(items)
+    result["interactive_feedback"] = f"{text}\n\n{fallback}" if text else fallback
+    _log_call_event(
+        manager,
+        session,
+        f"interactive_feedback 调用结束：随回馈补发 {len(items)} 条用户插话，"
+        f"会话 {session.session_id[:8]}",
+    )
+    return result
+
+
 def _describe_feedback(result: dict) -> str:
     """回馈的概要，只记数量不记内容：日志文件里不应留下用户输入的文字和图片"""
     text = result.get("interactive_feedback") or ""
@@ -1316,6 +1367,9 @@ async def launch_web_feedback_ui(
         if has_active_tabs:
             debug_log("檢測到活躍標籤頁，會話更新通知已發送")
 
+        # 補發 AI 上一輪工作期間用戶發來、hook 沒能送達的插話（此時頁面已拿到新會話）
+        await _deliver_fallback_interrupts(manager, session, project_directory)
+
     try:
         # 等待用戶回饋；有軟超時就只等一個窗口，逾時後會話與頁面保持原樣
         if soft_timeout is None:
@@ -1325,6 +1379,9 @@ async def launch_web_feedback_ui(
                 min(timeout, soft_timeout), keep_alive_on_timeout=True
             )
         debug_log("收到用戶回饋")
+        result = _append_fallback_interrupts(
+            manager, session, project_directory, result
+        )
         _log_call_event(
             manager,
             session,

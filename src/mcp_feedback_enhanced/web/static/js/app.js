@@ -47,6 +47,12 @@
         // 自動提交管理器
         this.autoSubmitManager = null;
 
+        // 撤回窗口（提交後短暫扣留）與 AI 工作期間的糾正，頁面缺少對應元素時為 null
+        this.pendingSendManager = null;
+        this.interruptManager = null;
+        // 伺服器在 status_update 裡告知它支援哪些功能；舊版伺服器沒有，視為都不支援
+        this.serverCapabilities = {};
+
         // 應用程式狀態
         this.isInitialized = false;
         this.pendingSubmission = null;
@@ -243,6 +249,10 @@
 
                         // 13. 初始化 Textarea 高度管理器
                         self.initializeTextareaHeightManager();
+
+                        // 13.1 初始化撤回窗口與 AI 工作期間的糾正
+                        self.initializePendingSendManager();
+                        self.initializeInterruptManager();
 
                         // 14. 應用設定到 UI
                         self.settingsManager.applyToUI();
@@ -615,6 +625,137 @@
     };
 
     /**
+     * 初始化撤回窗口：提交後先扣留幾秒才真正送給 AI，期間可撤回修改
+     *
+     * 頁面沒有倒數條元素（舊模板）時不啟用，行為與以往完全一致。
+     */
+    FeedbackApp.prototype.initializePendingSendManager = function() {
+        const feedbackModules = window.MCPFeedback;
+        if (!feedbackModules.PendingSendManager || !feedbackModules.createPendingSendView) {
+            console.warn('⚠️ PendingSendManager 模組未載入，跳過撤回窗口');
+            return;
+        }
+        const view = feedbackModules.createPendingSendView();
+        if (!view) {
+            console.warn('⚠️ 頁面沒有撤回窗口的元素，跳過');
+            return;
+        }
+
+        const self = this;
+        this.pendingSendManager = new feedbackModules.PendingSendManager({
+            send: function(message) {
+                return self.webSocketManager.send(message);
+            },
+            view: view,
+            ui: this.uiManager,
+            constants: feedbackModules.Utils.CONSTANTS,
+            restoreDraft: function(draft) {
+                self.restoreFeedbackDraft(draft);
+            },
+            recordMessage: function(feedbackData) {
+                self.recordUserMessage(feedbackData);
+            },
+            notify: function(text, type) {
+                feedbackModules.Utils.showMessage(text, type);
+            },
+            requestStatus: function() {
+                self.webSocketManager.requestSessionStatus();
+            }
+        });
+        view.bind(
+            function() { self.pendingSendManager.retract(); },
+            function() { self.pendingSendManager.flush(); }
+        );
+    };
+
+    /**
+     * 初始化 AI 工作期間的糾正：回饋送出後，同一個輸入框與按鈕改用來發送糾正
+     *
+     * 頁面沒有糾正面板元素（舊模板）時不啟用；伺服器不支援時由 serverCapabilities 擋住。
+     */
+    FeedbackApp.prototype.initializeInterruptManager = function() {
+        const feedbackModules = window.MCPFeedback;
+        if (!feedbackModules.InterruptManager || !feedbackModules.createInterruptView) {
+            console.warn('⚠️ InterruptManager 模組未載入，跳過糾正功能');
+            return;
+        }
+        const view = feedbackModules.createInterruptView();
+        if (!view) {
+            console.warn('⚠️ 頁面沒有糾正面板的元素，跳過');
+            return;
+        }
+
+        const self = this;
+        const getInput = function() {
+            return feedbackModules.Utils.safeQuerySelector('#combinedFeedbackText');
+        };
+        this.interruptManager = new feedbackModules.InterruptManager({
+            send: function(message) {
+                return self.webSocketManager.send(message);
+            },
+            view: view,
+            getText: function() {
+                const input = getInput();
+                return input ? input.value : '';
+            },
+            clearText: function() {
+                const input = getInput();
+                if (input) {
+                    input.value = '';
+                }
+            },
+            notify: function(text, type) {
+                feedbackModules.Utils.showMessage(text, type);
+            },
+            requestStatus: function() {
+                self.webSocketManager.requestSessionStatus();
+            }
+        });
+    };
+
+    /**
+     * 本次提交要不要留撤回窗口，回傳窗口秒數（0 表示立即送達）
+     */
+    FeedbackApp.prototype.getRetractWindowSeconds = function(feedbackData) {
+        // 頁面沒有倒數條，或伺服器是舊版（沒有告知支援）：立即送達
+        if (!this.pendingSendManager || this.serverCapabilities.retract_window !== true) {
+            return 0;
+        }
+        // 自動提交本來就是無人值守的，不留窗口
+        if (feedbackData.submission_method === 'auto') {
+            return 0;
+        }
+        // 上限與伺服器端一致（超過會被伺服器當成 0）
+        const seconds = Math.floor(Number(this.settingsManager.get('retractWindowSeconds')));
+        return seconds > 0 ? Math.min(seconds, 30) : 0;
+    };
+
+    /**
+     * 撤回後把內容放回輸入區，讓使用者修改後重新提交
+     */
+    FeedbackApp.prototype.restoreFeedbackDraft = function(draft) {
+        const input = window.MCPFeedback.Utils.safeQuerySelector('#combinedFeedbackText');
+        if (input) {
+            input.value = draft.feedback || '';
+        }
+        if (this.imageHandler) {
+            this.imageHandler.restoreImages(draft.images || []);
+        }
+
+        // 提交時停掉了會話超時計時器，撤回後回到等待狀態，要重新啟動
+        if (this.settingsManager && this.settingsManager.get('sessionTimeoutEnabled')) {
+            this.webSocketManager.updateSessionTimeoutSettings({
+                enabled: this.settingsManager.get('sessionTimeoutEnabled'),
+                seconds: this.settingsManager.get('sessionTimeoutSeconds')
+            });
+        }
+
+        if (input) {
+            input.focus();
+        }
+    };
+
+    /**
      * 處理 WebSocket 開啟
      */
     FeedbackApp.prototype.handleWebSocketOpen = function() {
@@ -655,9 +796,34 @@
                     console.log('✅ 回饋提交成功通知');
                     this.handleFeedbackReceived(data);
                 } else if (data.code === 'feedback.alreadySubmitted') {
-                    // 伺服器忽略了重複提交：回到已提交狀態並沿用既有提示
-                    this.uiManager.setFeedbackState(window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_SUBMITTED, this.currentSessionId);
+                    // 伺服器忽略了重複提交：回到已提交狀態並沿用既有提示；
+                    // 撤回窗口內則保持倒數狀態，提示由 handleSubmitError 依狀態給出
+                    if (!this.pendingSendManager || !this.pendingSendManager.isActive()) {
+                        this.uiManager.setFeedbackState(window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_SUBMITTED, this.currentSessionId);
+                    }
                     this.handleSubmitError();
+                } else if (data.code === 'session.feedbackPending') {
+                    // 回饋進入撤回窗口：窗口內伺服器不會把它交給 AI
+                    if (this.pendingSendManager) {
+                        this.pendingSendManager.enter(data.pending_send);
+                    }
+                } else if (data.code === 'session.feedbackRetracted') {
+                    if (this.pendingSendManager) {
+                        this.pendingSendManager.onRetracted(data);
+                    }
+                } else if (data.code === 'session.feedbackNotPending') {
+                    // 按下撤回時窗口剛好結束
+                    if (this.pendingSendManager) {
+                        this.pendingSendManager.onNotPending();
+                    }
+                }
+                break;
+            case 'interrupt_posted':
+            case 'interrupt_rejected':
+            case 'interrupt_update':
+                // AI 工作期間發送糾正的回執與狀態
+                if (this.interruptManager) {
+                    this.interruptManager.handleMessage(data);
                 }
                 break;
         }
@@ -692,9 +858,19 @@
      * 處理回饋接收
      */
     FeedbackApp.prototype.handleFeedbackReceived = function(data) {
+        // 撤回窗口到期或按了「立即送出」：回饋這時才真正送達 AI，先收起倒數條並補記會話歷史
+        if (this.pendingSendManager) {
+            this.pendingSendManager.onDelivered();
+        }
+
         // 使用 UI 管理器設置狀態
         this.uiManager.setFeedbackState(window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_SUBMITTED);
         this.uiManager.setLastSubmissionTime(Date.now());
+
+        // AI 開始工作：輸入框改作糾正之用（伺服器不支援時 isInterruptMode 為 false，維持原行為）
+        if (this.interruptManager && this.uiManager.isInterruptMode()) {
+            this.interruptManager.onFeedbackDelivered();
+        }
 
         // 調用已中斷時提示條要改成「回覆已保存」的說法
         this.renderCallInterruptedBanner();
@@ -845,6 +1021,14 @@
                     console.log('📝 上一輪回饋尚未送出，保留草稿');
                 }
 
+                // 3.1 舊會話的撤回窗口與糾正面板隨會話一起作廢（要在重置回饋狀態之前，與狀態同步切換）
+                if (self.pendingSendManager) {
+                    self.pendingSendManager.reset();
+                }
+                if (self.interruptManager) {
+                    self.interruptManager.reset();
+                }
+
                 // 4. 重置回饋狀態為等待中
                 if (self.uiManager) {
                     self.uiManager.setFeedbackState(window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_WAITING, self.currentSessionId);
@@ -946,7 +1130,11 @@
 
             // 檢查當前狀態，只有在非已提交狀態時才重置
             const currentState = this.uiManager.getFeedbackState();
-            if (currentState !== window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_SUBMITTED) {
+            if (currentState === window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_PENDING_SEND) {
+                // 回饋還在撤回窗口內：保持倒數狀態，重置會讓倒數條和按鈕對不上
+                this.uiManager.setFeedbackState(window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_PENDING_SEND, newSessionId);
+                console.log('🔒 會話更新：保護撤回窗口狀態，不重置');
+            } else if (currentState !== window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_SUBMITTED) {
                 this.uiManager.setFeedbackState(window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_WAITING, newSessionId);
                 console.log('🔄 會話更新：重置回饋狀態為等待新回饋');
             } else {
@@ -1017,9 +1205,24 @@
         // 刷新會話列表以顯示最新狀態
         this.refreshSessionList();
 
+        // 能力協商：舊版伺服器沒有 capabilities，視為不支援撤回窗口與糾正
+        this.serverCapabilities = statusInfo.capabilities || {};
+        if (this.uiManager) {
+            this.uiManager.setInterruptEnabled(this.serverCapabilities.interrupt === true);
+        }
+
+        // 撤回窗口：伺服器還扣留著回饋（重新整理、斷線重連後）就恢復倒數條。
+        // 這段時間伺服器狀態仍是 waiting，但回饋其實已經提交，不能當成「等待使用者回饋」
+        const holdingFeedback = !!this.pendingSendManager && this.pendingSendManager.syncFromStatus(statusInfo);
+
         // 重新整理後本地回饋狀態會重設成等待中：伺服器端已收過回饋就回到已提交，擋住再次送出
         if (this.uiManager && (statusInfo.status === 'feedback_submitted' || statusInfo.status === 'completed')) {
             this.uiManager.setFeedbackState(window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_SUBMITTED, sessionId);
+        }
+
+        // AI 工作期間的糾正面板與列表，在回饋狀態同步完之後依伺服器狀態校正
+        if (this.interruptManager) {
+            this.interruptManager.syncFromStatus(statusInfo);
         }
 
         // Cursor 取消了 AI 端調用時，伺服器會帶上 call_interrupted；軟超時返回後 AI 遲遲沒有
@@ -1035,6 +1238,10 @@
                 this.updateSummaryStatus(submittedMessage);
                 break;
             case 'waiting':
+                if (holdingFeedback) {
+                    // 回饋已提交、正在撤回窗口內：倒數條已說明狀態，也不能啟動自動提交
+                    break;
+                }
                 const waitingMessage = window.i18nManager ? window.i18nManager.t('feedback.waitingForUser') : '等待使用者回饋...';
                 this.updateSummaryStatus(waitingMessage);
 
@@ -1057,6 +1264,13 @@
     FeedbackApp.prototype.submitFeedback = function(submissionMethod) {
         console.log('📤 嘗試提交回饋...');
 
+        // AI 還在工作（回饋已送達）時，同一個按鈕與快捷鍵用來發送糾正；自動提交不會走到這裡
+        if (submissionMethod !== 'auto' && this.interruptManager && this.uiManager &&
+            this.uiManager.isInterruptMode()) {
+            this.interruptManager.submit();
+            return;
+        }
+
         // 檢查是否可以提交回饋
         if (!this.canSubmitFeedback()) {
             console.log('⚠️ 無法提交回饋');
@@ -1077,10 +1291,11 @@
      * 檢查是否可以提交回饋
      */
     FeedbackApp.prototype.canSubmitFeedback = function() {
-        // 已提交或處理中就不再送：等待端只會讀第一次的回饋（伺服器端也會忽略重複提交）
+        // 已提交、處理中或在撤回窗口內就不再送：等待端只會讀第一次的回饋（伺服器端也會忽略重複提交）
         const feedbackState = this.uiManager ? this.uiManager.getFeedbackState() : null;
         if (feedbackState === window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_SUBMITTED ||
-            feedbackState === window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_PROCESSING) {
+            feedbackState === window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_PROCESSING ||
+            feedbackState === window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_PENDING_SEND) {
             return false;
         }
 
@@ -1106,6 +1321,9 @@
         } else if (feedbackState === window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_PROCESSING) {
             const processingWarning = window.i18nManager ? window.i18nManager.t('feedback.processingFeedback') : '正在處理中，請稍候';
             window.MCPFeedback.Utils.showMessage(processingWarning, window.MCPFeedback.Utils.CONSTANTS.MESSAGE_WARNING);
+        } else if (feedbackState === window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_PENDING_SEND) {
+            const pendingWarning = window.i18nManager ? window.i18nManager.t('pendingSend.alreadyPending') : '回饋正在等待送出，要修改請先點「撤回修改」';
+            window.MCPFeedback.Utils.showMessage(pendingWarning, window.MCPFeedback.Utils.CONSTANTS.MESSAGE_WARNING);
         } else if (!this.webSocketManager || !this.webSocketManager.isReady()) {
             // 收集回饋數據，等待連接就緒後提交
             const feedbackData = this.collectFeedbackData(submissionMethod);
@@ -1157,9 +1375,17 @@
     FeedbackApp.prototype.submitFeedbackInternal = function(feedbackData) {
         console.log('📤 內部提交回饋...');
 
+        // 撤回窗口秒數；0 表示立即送達（功能未啟用、伺服器不支援或自動提交）
+        const retractWindow = this.getRetractWindowSeconds(feedbackData);
+
         try {
-            // 1. 首先記錄用戶訊息到會話歷史（立即保存到伺服器）
-            this.recordUserMessage(feedbackData);
+            if (retractWindow > 0) {
+                // 窗口內回饋可能被撤回：真正送達 AI 後才記入會話歷史，這裡先暫存
+                this.pendingSendManager.stashDraft(feedbackData);
+            } else {
+                // 1. 首先記錄用戶訊息到會話歷史（立即保存到伺服器）
+                this.recordUserMessage(feedbackData);
+            }
 
             // 2. 設置處理狀態
             if (this.uiManager) {
@@ -1179,12 +1405,16 @@
             }
 
             // 3. 發送回饋到 AI 助手
-            const success = this.webSocketManager.send({
+            const message = {
                 type: 'submit_feedback',
                 feedback: feedbackData.feedback,
                 images: feedbackData.images,
                 settings: feedbackData.settings
-            });
+            };
+            if (retractWindow > 0) {
+                message.retract_window = retractWindow;
+            }
+            const success = this.webSocketManager.send(message);
 
             if (success) {
                 // 重置表單狀態但保留文字內容
@@ -1204,6 +1434,11 @@
             console.error('❌ 發送回饋失敗:', error);
             const sendFailedMessage = window.i18nManager ? window.i18nManager.t('feedback.sendFailed') : '傳送失敗，請重試';
             window.MCPFeedback.Utils.showMessage(sendFailedMessage, window.MCPFeedback.Utils.CONSTANTS.MESSAGE_ERROR);
+
+            // 沒送出去的內容不會有送達或撤回通知，暫存也要丟掉
+            if (this.pendingSendManager) {
+                this.pendingSendManager.discardDraft();
+            }
 
             // 恢復到等待狀態
             if (this.uiManager) {
@@ -1253,13 +1488,18 @@
     /**
      * 新會話到來時是否要清空回饋表單
      *
-     * 上一輪回饋已送出（或正在送出）時，輸入框裡留的是已送出的內容，要清掉；
+     * 上一輪回饋已送出（或正在送出、在撤回窗口內）時，輸入框裡留的是已送出的內容，要清掉；
      * 還在等待狀態表示使用者可能寫到一半，AI 重試呼叫產生的新會話不能把草稿洗掉。
+     * 糾正模式下輸入框裡是使用者正在寫的糾正（已送出的原文在回饋送達時就清掉了），同樣要保留。
      */
     FeedbackApp.prototype.shouldClearFeedbackOnNewSession = function() {
+        if (this.uiManager && this.uiManager.isInterruptMode()) {
+            return false;
+        }
         const state = this.uiManager ? this.uiManager.getFeedbackState() : null;
         const constants = window.MCPFeedback.Utils.CONSTANTS;
-        return state === constants.FEEDBACK_SUBMITTED || state === constants.FEEDBACK_PROCESSING;
+        return state === constants.FEEDBACK_SUBMITTED || state === constants.FEEDBACK_PROCESSING ||
+            state === constants.FEEDBACK_PENDING_SEND;
     };
 
     /**

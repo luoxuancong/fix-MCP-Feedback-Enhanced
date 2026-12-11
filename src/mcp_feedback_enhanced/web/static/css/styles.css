@@ -1435,6 +1435,135 @@ h3.combined-section-title {
     }
 }
 
+/* 警示按鈕：撤回修改、發送糾正 */
+.btn-warning {
+    background: var(--warning-color);
+    color: #1e1e1e;
+}
+
+.btn-warning:hover {
+    background: #fb8c00;
+}
+
+/* 撤回窗口倒數條：提交後先扣留幾秒才真正送給 AI，期間可撤回修改 */
+.pending-send-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 14px;
+    margin-bottom: 12px;
+    border: 1px solid var(--warning-color);
+    border-radius: 8px;
+    background: rgba(255, 152, 0, 0.1);
+}
+
+.pending-send-text {
+    flex: 1;
+    min-width: 0;
+    font-size: 14px;
+    color: var(--text-primary);
+}
+
+.pending-send-actions {
+    display: flex;
+    flex-shrink: 0;
+    gap: 8px;
+}
+
+/* AI 工作期間的糾正面板：說明送達時機，並列出已發送的糾正 */
+.interrupt-panel {
+    margin-bottom: 12px;
+    padding: 10px 14px;
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    background: var(--bg-secondary);
+}
+
+.interrupt-hint {
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--text-secondary);
+}
+
+.interrupt-list {
+    list-style: none;
+    margin: 8px 0 0;
+    padding: 0;
+}
+
+.interrupt-list:empty {
+    display: none;
+}
+
+.interrupt-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 6px 0;
+    border-top: 1px solid var(--border-color);
+    font-size: 13px;
+}
+
+.interrupt-item-text {
+    flex: 1;
+    min-width: 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    color: var(--text-primary);
+}
+
+.interrupt-badge {
+    flex-shrink: 0;
+    padding: 1px 8px;
+    border: 1px solid var(--border-color);
+    border-radius: 10px;
+    font-size: 12px;
+    color: var(--text-secondary);
+}
+
+.interrupt-item[data-status="pending"] .interrupt-badge {
+    border-color: var(--warning-color);
+    color: var(--warning-color);
+}
+
+.interrupt-item[data-status="consumed"] .interrupt-badge,
+.interrupt-item[data-status="fallback"] .interrupt-badge {
+    border-color: var(--success-color);
+    color: var(--success-color);
+}
+
+.interrupt-item[data-status="revoked"],
+.interrupt-item[data-status="expired"] {
+    opacity: 0.6;
+}
+
+.interrupt-revoke-btn {
+    flex-shrink: 0;
+    padding: 2px 10px;
+    border: 1px solid var(--border-color);
+    border-radius: 4px;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 12px;
+    cursor: pointer;
+}
+
+.interrupt-revoke-btn:hover:not(:disabled) {
+    background: var(--surface-color);
+}
+
+@media (max-width: 768px) {
+    .pending-send-bar {
+        flex-direction: column;
+        align-items: stretch;
+    }
+
+    .pending-send-actions {
+        justify-content: flex-end;
+    }
+}
+
 /* Placeholder 文本換行修復 - 全局樣式 */
 textarea::placeholder,
 #combinedFeedbackText::placeholder {

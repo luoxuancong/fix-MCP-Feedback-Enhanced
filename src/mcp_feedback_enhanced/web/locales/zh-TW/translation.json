@@ -110,6 +110,10 @@
             "title": "回饋已提交",
             "message": "等待下次 MCP 呼叫"
         },
+        "pendingSend": {
+            "title": "回饋待送出",
+            "message": "撤回窗口內，可撤回修改"
+        },
         "completed": {
             "title": "已完成"
         }
@@ -120,7 +124,46 @@
         "submit": "✅ 提交回饋",
         "processing": "處理中...",
         "submitted": "已提交",
+        "pendingSend": "等待送出...",
+        "sendInterrupt": "發送糾正",
         "close": "關閉"
+    },
+    "pendingSend": {
+        "countdown": "回饋將在 {seconds} 秒後送出",
+        "sending": "正在送出...",
+        "retract": "撤回修改",
+        "sendNow": "立即送出",
+        "retracted": "已撤回，內容已放回輸入框，可以修改後重新提交",
+        "retractedReload": "已撤回，文字已放回輸入框；圖片需要重新添加",
+        "tooLate": "回饋已經送出，無法撤回",
+        "alreadyPending": "回饋正在等待送出，要修改請先點「撤回修改」"
+    },
+    "interrupt": {
+        "placeholder": "AI 還在工作。想讓它改變做法？在這裡輸入糾正，AI 下一次執行工具時會收到。",
+        "hintHook": "糾正會在 AI 下一次執行工具（讀寫檔案、執行命令等）之前送達；無法打斷它正在生成的內容或正在執行的長時間命令。",
+        "hintNoHook": "尚未安裝插話 hook：糾正會在 AI 下一次呼叫 interactive_feedback 時才送達。",
+        "empty": "請輸入要發送的糾正內容",
+        "tooLong": "糾正內容太長，請精簡後再發送",
+        "tooMany": "還有太多糾正尚未送達，請稍後再發",
+        "notSubmitted": "目前還不能發送糾正，請等回饋送出後再試",
+        "posted": "糾正已記下，等待送達 AI",
+        "revoke": "撤銷",
+        "revoked": "糾正已撤銷",
+        "revokeTooLate": "來不及撤銷：AI 已經收到這條糾正",
+        "revokeGone": "這條糾正已不在待送達列表中",
+        "status": {
+            "pending": "待送達",
+            "consumed": "AI 已收到",
+            "fallback": "已隨本次呼叫補發給 AI",
+            "revoked": "已撤銷",
+            "expired": "已過期，未送達",
+            "missing": "狀態未知"
+        }
+    },
+    "retractWindow": {
+        "title": "撤回窗口",
+        "label": "撤回窗口時間（秒）",
+        "description": "提交回饋後先等待這段時間才真正送給 AI，期間可以撤回修改。設為 0 表示關閉，提交後立即送出；自動提交不受影響"
     },
     "sessionTimeout": {
         "triggered": "會話已逾時，程式即將關閉",
@@ -476,6 +519,9 @@
         "timeout": "會話已逾時",
         "cleaned": "會話已清理",
         "feedbackSubmitted": "回饋已成功提交",
+        "feedbackPending": "回饋已進入撤回窗口",
+        "feedbackRetracted": "已撤回回饋",
+        "feedbackNotPending": "沒有待送出的回饋",
         "userMessageRecorded": "使用者訊息已記錄",
         "historySaved": "會話歷史已儲存（{count} 個會話）",
         "historyLoaded": "會話歷史已載入"
