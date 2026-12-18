@@ -25,6 +25,7 @@ from jinja2 import Environment, FileSystemLoader
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 WEB = PROJECT_ROOT / "src" / "mcp_feedback_enhanced" / "web"
 STATIC_JS = WEB / "static" / "js"
+STATIC_CSS = WEB / "static" / "css"
 LOCALES = WEB / "locales"
 LANGUAGES = ("zh-TW", "zh-CN", "en")
 
@@ -121,6 +122,35 @@ class _IdsInsideDiv(HTMLParser):
             self.depth -= 1
 
 
+class _DirectChildDivs(HTMLParser):
+    """找出某個 class 的 <div>，記錄它每個直接子 <div> 之內（含自身）出現的 id；
+    用來確認幾個元素分屬容器的哪一個直接子塊。只追蹤 div 的嵌套層數"""
+
+    def __init__(self, container_class: str) -> None:
+        super().__init__()
+        self.container_class = container_class
+        self.depth = 0  # 0 表示還沒進入容器；1 是容器本身，2 起是直接子塊的內部
+        self.children: list[set[str]] = []
+
+    def handle_starttag(self, tag, attrs):
+        attributes = dict(attrs)
+        if self.depth == 0:
+            classes = (attributes.get("class") or "").split()
+            if tag == "div" and self.container_class in classes:
+                self.depth = 1
+            return
+        if tag == "div":
+            self.depth += 1
+            if self.depth == 2:
+                self.children.append(set())
+        if self.depth >= 2 and attributes.get("id"):
+            self.children[-1].add(attributes["id"])
+
+    def handle_endtag(self, tag):
+        if self.depth and tag == "div":
+            self.depth -= 1
+
+
 @pytest.fixture(scope="module")
 def page_html() -> str:
     """不帶任何上下文渲染頁面模板：模板有語法或 include 問題時這裡就會失敗"""
@@ -164,6 +194,53 @@ class TestPageTemplate:
         assert {"interruptInput", "interruptSendBtn"} <= parser.inside_ids
         assert "combinedFeedbackText" not in parser.inside_ids
         assert "submitBtn" not in parser.inside_ids
+
+    def test_panel_and_feedback_blocks_can_swap_places(self, page_html):
+        """現在能填的那一塊要排在最上面：糾正面板靠 CSS order 在最前與最後之間切換，
+        所以面板必須與回饋輸入框、圖片附件是同一個 compose-stack 的直接子塊。
+        回饋輸入框（含提交與提示詞按鈕）和圖片附件是一體的：圖片附件緊跟在輸入框後面，
+        中間沒有別的塊，兩者都不單獨排序，換位置時永遠一起走"""
+        parser = _DirectChildDivs("compose-stack")
+        parser.feed(page_html)
+
+        def block_of(element_id):
+            return next(
+                (
+                    index
+                    for index, ids in enumerate(parser.children)
+                    if element_id in ids
+                ),
+                None,
+            )
+
+        panel = block_of("interruptPanel")
+        feedback = block_of("combinedFeedbackText")
+        assert panel is not None, "糾正面板不在 compose-stack 的直接子塊裡"
+        assert feedback is not None, "回饋輸入框不在 compose-stack 的直接子塊裡"
+        # 模板順序是面板在前：AI 工作中時糾正排最上面
+        assert panel < feedback
+        for element_id in ("submitBtn", "combinedPromptButtons"):
+            assert block_of(element_id) == feedback, element_id
+        assert block_of("combinedImageUploadArea") == feedback + 1
+
+    def test_compose_stack_styles_reorder_the_panel(self):
+        """面板排到最後靠的是 flex 的 order：容器不是 flex 列、或規則被改掉，排序就失效；
+        回饋輸入框與圖片附件不能被單獨設 order，否則兩者會被拆開"""
+        css = _read(STATIC_CSS / "styles.css")
+        stack = re.search(r"\.compose-stack\s*\{([^}]*)\}", css)
+        assert stack is not None
+        assert re.search(r"display:\s*flex\b", stack.group(1))
+        assert re.search(r"flex-direction:\s*column\b", stack.group(1))
+        last = re.search(r"\.interrupt-panel\.interrupt-panel-last\s*\{([^}]*)\}", css)
+        assert last is not None
+        assert re.search(r"order:\s*1\b", last.group(1))
+        # 整份樣式表裡只有面板的這條規則設了 order（flex 排序專用）
+        order_rules = re.findall(r"(?<![\w-])order:\s*-?\d+", css)
+        assert len(order_rules) == 1, order_rules
+
+    def test_changed_stylesheet_is_cache_busted(self, page_html):
+        """樣式表和腳本一樣會被瀏覽器快取：改了樣式沒換版本號，舊頁面會一直用舊排版"""
+        assert re.search(r"/static/css/styles\.css\?v=\d+", page_html)
 
     def test_new_modules_load_after_namespace_and_before_app(self, page_html):
         scripts = re.findall(r'<script src="/static/js/([^"?]+)', page_html)

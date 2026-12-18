@@ -1414,11 +1414,17 @@ h3.combined-section-title {
     flex: 1;
 }
 
-.feedback-title-container .combined-submit-btn {
-    flex-shrink: 0;
-    padding: 8px 16px;
-    font-size: 13px;
-    white-space: nowrap;
+/* 文字回饋標籤行：標籤在左，提交按鈕在右，緊貼在回饋輸入框上方（糾正面板之下） */
+.input-label-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 8px;
+}
+
+.input-label-row .input-label {
+    margin-bottom: 0;
 }
 
 /* 響應式設計 - 小螢幕時垂直排列 */
@@ -1427,11 +1433,6 @@ h3.combined-section-title {
         flex-direction: column;
         align-items: flex-start;
         gap: 12px;
-    }
-
-    .feedback-title-container .combined-submit-btn {
-        align-self: flex-end;
-        width: auto;
     }
 }
 
@@ -1480,6 +1481,25 @@ h3.combined-section-title {
     border-left: 3px solid var(--warning-color);
     border-radius: 8px;
     background: var(--bg-secondary);
+}
+
+/* 回饋區的兩組輸入（糾正面板、回饋輸入框）：現在能填的那一組排在最上面。
+   用 flex 的 order 換顯示順序，不搬動 DOM，焦點、草稿與捲動位置都不受影響 */
+.compose-stack {
+    display: flex;
+    flex-direction: column;
+}
+
+/* 容器改成 flex 後子元素不參與壓縮，高度仍由內容決定，與原來的塊級排版一致 */
+.compose-stack > * {
+    flex-shrink: 0;
+}
+
+/* AI 不在工作、輪到填回饋時，停用的糾正面板排到回饋輸入區與圖片附件之後；
+   前一組自帶下邊距，面板在最後就不需要再留 */
+.interrupt-panel.interrupt-panel-last {
+    order: 1;
+    margin-bottom: 0;
 }
 
 .interrupt-title {

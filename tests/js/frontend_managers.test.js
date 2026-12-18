@@ -37,7 +37,7 @@ const TRANSLATIONS = {
     'interrupt.notSubmitted': 'NOT_SUBMITTED',
     'interrupt.hintHook': 'HINT_HOOK',
     'interrupt.hintNoHook': 'HINT_NO_HOOK',
-    'interrupt.draftDiscarded': 'DRAFT_DISCARDED',
+    'interrupt.hintIdle': 'HINT_IDLE',
     'interrupt.revoke': 'REVOKE_BTN',
     'interrupt.status.pending': 'ST_PENDING',
     'interrupt.status.consumed': 'ST_CONSUMED',
@@ -187,6 +187,25 @@ class FakeElement {
 
     removeAttribute(name) {
         delete this.attributes[name];
+    }
+
+    // 只實作用到的 toggle / contains，類名存在 className 字串裡，與真實 DOM 一致
+    get classList() {
+        const element = this;
+        const names = () => String(element.className).split(/\s+/).filter(Boolean);
+        return {
+            contains: (name) => names().includes(name),
+            toggle: (name, force) => {
+                const current = names();
+                const on = force === undefined ? !current.includes(name) : Boolean(force);
+                const next = current.filter((item) => item !== name);
+                if (on) {
+                    next.push(name);
+                }
+                element.className = next.join(' ');
+                return on;
+            },
+        };
     }
 
     addEventListener(type, fn) {
@@ -575,6 +594,8 @@ function makeInterrupt(overrides = {}) {
         cleared: 0,
         busyCalls: [],
         panelVisible: false,
+        // 發送按鈕是否可用（AI 不在工作時為 false）；null 表示還沒設定過
+        sendEnabled: null,
         hint: '',
         rendered: null,
         // 附圖：入口是否開啟、最近一次渲染的縮圖、縮圖渲染次數
@@ -597,6 +618,9 @@ function makeInterrupt(overrides = {}) {
         },
         setBusy(on) {
             state.busyCalls.push(on);
+        },
+        setSendEnabled(on) {
+            state.sendEnabled = on;
         },
         setImagesEnabled(on) {
             state.imagesEnabled = on;
@@ -653,11 +677,35 @@ test('糾正：舊版伺服器沒有 capabilities 時完全不啟用', () => {
     assert.equal(state.panelVisible, false);
 });
 
-test('糾正：離開已提交狀態時收起面板', () => {
+// 需求變更：面板常駐，不再隨 AI 工作階段結束而收起（否則寫到一半的糾正會跟著被藏起來）
+test('糾正：離開已提交狀態後面板仍在，改為待機：換成說明提示、發送停用', () => {
     const { manager, state } = makeInterrupt();
     manager.syncFromStatus(WORKING_STATUS);
+    assert.equal(state.sendEnabled, true);
 
     manager.syncFromStatus({ ...WORKING_STATUS, status: 'waiting' });
+
+    assert.equal(state.panelVisible, true);
+    assert.equal(state.hint, 'HINT_IDLE');
+    assert.equal(state.sendEnabled, false);
+});
+
+test('糾正：伺服器支援但回饋還沒送出時，面板一開始就顯示（待機）', () => {
+    const { manager, state } = makeInterrupt();
+
+    manager.syncFromStatus({ status: 'waiting', capabilities: { interrupt: true }, interrupts: [] });
+
+    assert.equal(state.panelVisible, true);
+    assert.equal(state.hint, 'HINT_IDLE');
+    assert.equal(state.sendEnabled, false);
+});
+
+test('糾正：伺服器降級為不支援時面板才收起', () => {
+    const { manager, state } = makeInterrupt();
+    manager.syncFromStatus(WORKING_STATUS);
+    assert.equal(state.panelVisible, true);
+
+    manager.syncFromStatus({ status: 'feedback_submitted' });
 
     assert.equal(state.panelVisible, false);
 });
@@ -870,19 +918,22 @@ test('糾正：回饋送達後進入工作模式並顯示面板', () => {
     assert.equal(state.panelVisible, true);
 });
 
-test('糾正：送達後收到狀態同步仍保持工作模式，結束後才收起', () => {
+test('糾正：送達後收到狀態同步仍保持工作模式，結束後轉為待機（面板仍在）', () => {
     const { manager, state } = makeInterrupt();
     manager.onFeedbackDelivered();
 
     manager.syncFromStatus(WORKING_STATUS);
     assert.equal(state.panelVisible, true);
+    assert.equal(state.sendEnabled, true);
     assert.equal(state.cleared, 0); // 仍在工作中，不會把輸入框裡的糾正清掉
 
     manager.syncFromStatus({ ...WORKING_STATUS, status: 'completed' });
-    assert.equal(state.panelVisible, false);
+    assert.equal(state.panelVisible, true);
+    assert.equal(state.sendEnabled, false);
+    assert.equal(state.cleared, 0);
 });
 
-test('糾正：新會話重置後面板收起、列表清空', () => {
+test('糾正：新會話重置後列表清空、輪詢停止，面板仍在並轉為待機', () => {
     const { manager, timers, state } = makeInterrupt();
     manager.syncFromStatus({
         ...WORKING_STATUS,
@@ -891,41 +942,83 @@ test('糾正：新會話重置後面板收起、列表清空', () => {
 
     manager.reset();
 
-    assert.equal(state.panelVisible, false);
+    assert.equal(state.panelVisible, true);
+    assert.equal(state.sendEnabled, false);
     assert.equal(timers.intervals.size, 0);
     same(manager.items, []);
+    same(state.rendered.items, []);
 });
 
-test('糾正：離開工作模式時清掉沒發送的糾正並提示', () => {
+// 需求變更：以前離開工作階段會清掉沒發送的糾正並提示（interrupt.draftDiscarded），
+// 現在草稿一律保留，由使用者自己決定發送或刪除
+test('糾正：離開工作模式時保留沒發送的糾正，不清空也不提示', () => {
     const { manager, state } = makeInterrupt({ text: '寫到一半的糾正' });
     manager.syncFromStatus(WORKING_STATUS);
 
-    // AI 回來重新呼叫了 interactive_feedback：上一輪的糾正已經沒有對象
+    // AI 回來重新呼叫了 interactive_feedback：寫到一半的內容原樣留在面板裡
     manager.syncFromStatus({ ...WORKING_STATUS, status: 'waiting' });
 
-    assert.equal(state.cleared, 1);
-    assert.equal(state.text, '');
-    same(state.notices, [['DRAFT_DISCARDED', 'info']]);
-});
-
-test('糾正：離開工作模式時輸入框只有空白就悄悄清掉，不提示', () => {
-    const { manager, state } = makeInterrupt({ text: '  \n ' });
-    manager.syncFromStatus(WORKING_STATUS);
-
-    manager.syncFromStatus({ ...WORKING_STATUS, status: 'waiting' });
-
-    assert.equal(state.text, '');
+    assert.equal(state.cleared, 0);
+    assert.equal(state.text, '寫到一半的糾正');
     same(state.notices, []);
+    assert.equal(state.panelVisible, true);
 });
 
-test('糾正：新會話重置時同樣清掉沒發送的糾正', () => {
+test('糾正：新會話重置時同樣保留沒發送的糾正', () => {
     const { manager, state } = makeInterrupt({ text: '舊的糾正' });
     manager.syncFromStatus(WORKING_STATUS);
 
     manager.reset();
 
-    assert.equal(state.text, '');
-    same(state.notices, [['DRAFT_DISCARDED', 'info']]);
+    assert.equal(state.cleared, 0);
+    assert.equal(state.text, '舊的糾正');
+    same(state.notices, []);
+});
+
+test('糾正：保留下來的草稿在下一輪 AI 工作時可以直接發送', () => {
+    const { manager, state } = makeInterrupt({ text: '寫到一半的糾正' });
+    manager.syncFromStatus(WORKING_STATUS);
+    manager.syncFromStatus({ ...WORKING_STATUS, status: 'waiting' });
+    manager.reset();
+    assert.equal(state.sendEnabled, false);
+
+    manager.syncFromStatus(WORKING_STATUS);
+    assert.equal(state.sendEnabled, true);
+    manager.submit();
+
+    same(state.sent, [{ type: 'submit_interrupt', text: '寫到一半的糾正' }]);
+});
+
+test('糾正：AI 不在工作時發送被擋下，提示原因，草稿與輸入框都不動', () => {
+    const { manager, state } = makeInterrupt({ text: '想先寫好' });
+    manager.syncFromStatus({ status: 'waiting', capabilities: { interrupt: true }, interrupts: [] });
+
+    manager.submit();
+
+    same(state.sent, []);
+    same(state.notices, [['HINT_IDLE', 'warning']]);
+    assert.equal(state.cleared, 0);
+    assert.equal(state.text, '想先寫好');
+    same(state.busyCalls, []); // 沒有進入等回執的忙碌狀態
+});
+
+test('糾正：發送後 AI 先回來、回執才到：按鈕保持停用，列表與面板照常更新', () => {
+    const { manager, state } = makeInterrupt({ text: '剛發的糾正' });
+    manager.syncFromStatus(WORKING_STATUS);
+    manager.submit();
+    assert.equal(state.busyCalls.at(-1), true);
+
+    manager.syncFromStatus({ ...WORKING_STATUS, status: 'waiting' });
+    manager.handleMessage({
+        type: 'interrupt_posted',
+        item: { id: 'a', text: '剛發的糾正', status: 'pending' },
+        interrupts: [{ id: 'a', text: '剛發的糾正', status: 'pending' }],
+    });
+
+    assert.equal(state.busyCalls.at(-1), false);
+    assert.equal(state.sendEnabled, false);
+    assert.equal(state.panelVisible, true);
+    assert.equal(state.rendered.items.length, 1);
 });
 
 test('糾正：沒進入過工作模式時重置，不動輸入框也不提示', () => {
@@ -1036,14 +1129,21 @@ test('糾正附圖：舊版伺服器上添加圖片只提示，不收下圖片',
     assert.equal(manager.images.length, 0);
 });
 
-test('糾正附圖：不在 AI 工作階段時忽略添加', async () => {
-    const { manager, state } = makeInterrupt();
+// 需求變更：以前不在工作階段時忽略添加；面板常駐後，圖片和文字一樣當作草稿保留
+test('糾正附圖：不在 AI 工作階段時也能添加，當作草稿保留，進入工作後隨糾正一起發送', async () => {
+    const { manager, state } = makeInterrupt({ text: '' });
     manager.syncFromStatus({ ...IMAGE_STATUS, status: 'waiting' });
 
     await manager.addFiles([fakeFile('a.png', 1000)]);
 
-    assert.equal(manager.images.length, 0);
+    assert.equal(manager.images.length, 1);
     same(state.notices, []);
+
+    manager.syncFromStatus(IMAGE_STATUS);
+    manager.submit();
+
+    assert.equal(state.sent.length, 1);
+    assert.equal(state.sent[0].images.length, 1);
 });
 
 test('糾正附圖：添加的圖片讀成 base64 並渲染縮圖', async () => {
@@ -1228,30 +1328,31 @@ test('糾正附圖：被伺服器拒絕時保留文字與圖片，並提示對�
     }
 });
 
-test('糾正附圖：離開工作階段時，沒發送的圖片連同文字一起清掉並提示', async () => {
-    const { manager, state } = makeInterrupt({ text: '' });
+test('糾正附圖：離開工作階段時，沒發送的圖片連同文字一起保留，不清掉也不提示', async () => {
+    const { manager, state } = makeInterrupt({ text: '待發送的文字' });
     manager.syncFromStatus(IMAGE_STATUS);
     await manager.addFiles([fakeFile('a.png', 1000)]);
 
     manager.syncFromStatus({ ...IMAGE_STATUS, status: 'waiting' });
 
-    assert.equal(manager.images.length, 0);
-    same(state.imagesRendered.images, []);
-    same(state.notices, [['DRAFT_DISCARDED', 'info']]);
+    assert.equal(manager.images.length, 1);
+    assert.equal(state.imagesRendered.images.length, 1);
+    assert.equal(state.text, '待發送的文字');
+    same(state.notices, []);
 });
 
-test('糾正附圖：新會話重置時同樣清掉沒發送的圖片', async () => {
+test('糾正附圖：新會話重置時同樣保留沒發送的圖片', async () => {
     const { manager, state } = makeInterrupt({ text: '' });
     manager.syncFromStatus(IMAGE_STATUS);
     await manager.addFiles([fakeFile('a.png', 1000)]);
 
     manager.reset();
 
-    assert.equal(manager.images.length, 0);
-    same(state.notices, [['DRAFT_DISCARDED', 'info']]);
+    assert.equal(manager.images.length, 1);
+    same(state.notices, []);
 });
 
-test('糾正附圖：讀取圖片期間已離開工作階段時，圖片被丟棄', async () => {
+test('糾正附圖：讀取圖片期間離開工作階段時，圖片照常加入草稿', async () => {
     let finish;
     const { manager } = makeInterrupt({
         readFile: () =>
@@ -1266,8 +1367,8 @@ test('糾正附圖：讀取圖片期間已離開工作階段時，圖片被丟�
     finish('B64');
     await adding;
 
-    assert.equal(manager.images.length, 0);
-    // 圖片被丟棄，占著的額度也要還回去
+    // 使用者選的圖片不因階段切換而丟：和文字一樣留在草稿裡，占著的額度也要還回去
+    assert.equal(manager.images.length, 1);
     assert.equal(manager.readingCount, 0);
     assert.equal(manager.readingBytes, 0);
 });
@@ -1514,6 +1615,163 @@ test('糾正 DOM：忙碌時發送按鈕停用，結束後恢復', () => {
     assert.equal(doc.byId.interruptSendBtn.disabled, false);
 });
 
+test('糾正 DOM：發送按鈕停用時輸入框一起停用；忙碌與可發送兩個條件共同決定', () => {
+    const { createInterruptView } = load('interrupt-manager.js');
+    const doc = new FakeDocument(INTERRUPT_VIEW_IDS);
+    const view = createInterruptView(doc);
+    const { interruptSendBtn: sendBtn, interruptInput: input } = doc.byId;
+
+    // AI 不在工作：按鈕按不了，輸入框也不能輸入
+    view.setSendEnabled(false);
+    assert.equal(sendBtn.disabled, true);
+    assert.equal(input.disabled, true);
+
+    // 待機期間回執結束（setBusy(false)）不能把按鈕和輸入框誤放開
+    view.setBusy(true);
+    view.setBusy(false);
+    assert.equal(sendBtn.disabled, true);
+    assert.equal(input.disabled, true);
+
+    view.setSendEnabled(true);
+    assert.equal(sendBtn.disabled, false);
+    assert.equal(input.disabled, false);
+
+    // 能發送但還在等回執：按鈕與輸入框都停用
+    view.setBusy(true);
+    assert.equal(sendBtn.disabled, true);
+    assert.equal(input.disabled, true);
+    view.setBusy(false);
+    assert.equal(sendBtn.disabled, false);
+    assert.equal(input.disabled, false);
+});
+
+test('糾正 DOM：停用輸入框不動裡面已有的草稿，能發送時接著用', () => {
+    const { createInterruptView } = load('interrupt-manager.js');
+    const doc = new FakeDocument(INTERRUPT_VIEW_IDS);
+    const view = createInterruptView(doc);
+    const input = doc.byId.interruptInput;
+
+    view.setSendEnabled(true);
+    input.value = '寫到一半的糾正';
+
+    view.setSendEnabled(false);
+    assert.equal(input.disabled, true);
+    assert.equal(input.value, '寫到一半的糾正');
+
+    view.setSendEnabled(true);
+    assert.equal(input.disabled, false);
+    assert.equal(input.value, '寫到一半的糾正');
+});
+
+test('糾正 DOM：能發送（AI 工作中）時面板排最上面，不能發送時排到回饋輸入區之後', () => {
+    const { createInterruptView } = load('interrupt-manager.js');
+    const doc = new FakeDocument(INTERRUPT_VIEW_IDS);
+    const view = createInterruptView(doc);
+    const panel = doc.byId.interruptPanel;
+    const isLast = () => panel.classList.contains('interrupt-panel-last');
+
+    // AI 不在工作：現在能填的是回饋輸入區，面板退到最後
+    view.setSendEnabled(false);
+    assert.equal(isLast(), true);
+
+    // AI 開始工作：能填的換成糾正，面板回到最上面
+    view.setSendEnabled(true);
+    assert.equal(isLast(), false);
+
+    // 重複同步同一個狀態不會疊加類名，也不會來回跳
+    view.setSendEnabled(true);
+    assert.equal(isLast(), false);
+    view.setSendEnabled(false);
+    view.setSendEnabled(false);
+    assert.equal(isLast(), true);
+    const classNames = panel.className.split(/\s+/).filter(Boolean);
+    assert.equal(classNames.filter((name) => name === 'interrupt-panel-last').length, 1);
+});
+
+test('糾正 DOM：等回執的忙碌狀態不改變面板位置，面板原有的類名也保留', () => {
+    const { createInterruptView } = load('interrupt-manager.js');
+    const doc = new FakeDocument(INTERRUPT_VIEW_IDS);
+    const view = createInterruptView(doc);
+    const panel = doc.byId.interruptPanel;
+    panel.className = 'interrupt-panel';
+
+    // 工作中發送糾正：按鈕暫時停用，但現在能填的仍是糾正，面板不能跳到下面
+    view.setSendEnabled(true);
+    view.setBusy(true);
+    assert.equal(panel.classList.contains('interrupt-panel-last'), false);
+    view.setBusy(false);
+    assert.equal(panel.classList.contains('interrupt-panel-last'), false);
+
+    // 待機時回執結束也不會把面板拉回最上面
+    view.setSendEnabled(false);
+    view.setBusy(true);
+    view.setBusy(false);
+    assert.equal(panel.classList.contains('interrupt-panel-last'), true);
+
+    // 排序只是多加一個類名，不覆蓋面板原有的樣式類
+    assert.equal(panel.classList.contains('interrupt-panel'), true);
+});
+
+test('糾正 DOM：舊模板沒有附圖元素時，停用與恢復輸入框也不報錯', () => {
+    const { createInterruptView } = load('interrupt-manager.js');
+    const doc = new FakeDocument(INTERRUPT_VIEW_IDS);
+    const view = createInterruptView(doc);
+
+    assert.doesNotThrow(() => {
+        view.setSendEnabled(false);
+        view.setBusy(true);
+        view.setBusy(false);
+        view.setSendEnabled(true);
+    });
+    assert.equal(doc.byId.interruptInput.disabled, false);
+});
+
+test('糾正 DOM：發送時焦點在輸入框，回執後還給輸入框；沒有焦點或焦點已被別處拿走則不動', () => {
+    const { createInterruptView } = load('interrupt-manager.js');
+    const doc = new FakeDocument(INTERRUPT_VIEW_IDS);
+    const view = createInterruptView(doc);
+    const input = doc.byId.interruptInput;
+    const other = {};
+    let focusCalls = 0;
+    doc.body = {};
+    input.focus = () => {
+        focusCalls++;
+        doc.activeElement = input;
+    };
+    view.setSendEnabled(true);
+
+    // 焦點在輸入框，輸入框被停用後瀏覽器把焦點丟回 body：回執後還給輸入框
+    doc.activeElement = input;
+    view.setBusy(true);
+    doc.activeElement = doc.body;
+    view.setBusy(false);
+    assert.equal(focusCalls, 1);
+    assert.equal(doc.activeElement, input);
+
+    // 發送前焦點就不在輸入框（例如用滑鼠點發送按鈕）：不去搶焦點
+    doc.activeElement = doc.body;
+    view.setBusy(true);
+    view.setBusy(false);
+    assert.equal(focusCalls, 1);
+
+    // 等回執期間使用者把焦點移到別處：不搶
+    doc.activeElement = input;
+    view.setBusy(true);
+    doc.activeElement = other;
+    view.setBusy(false);
+    assert.equal(focusCalls, 1);
+    assert.equal(doc.activeElement, other);
+
+    // 回執後 AI 已不在工作、輸入框仍停用：不嘗試聚焦
+    doc.activeElement = input;
+    view.setBusy(true);
+    view.setSendEnabled(false);
+    doc.activeElement = doc.body;
+    view.setBusy(false);
+    assert.equal(focusCalls, 1);
+    assert.equal(input.disabled, true);
+});
+
 test('糾正 DOM：缺少任何一個元素都回傳 null（舊模板不啟用功能）', () => {
     const { createInterruptView } = load('interrupt-manager.js');
 
@@ -1532,6 +1790,27 @@ function makeImageView() {
     const doc = new FakeDocument([...INTERRUPT_VIEW_IDS, ...INTERRUPT_IMAGE_IDS]);
     return { doc, view: createInterruptView(doc) };
 }
+
+test('糾正 DOM：發送按鈕停用時添加圖片按鈕一起停用，已有的縮圖保留', () => {
+    const { doc, view } = makeImageView();
+    const imageBtn = doc.byId.interruptImageBtn;
+
+    view.renderImages([{ name: 'a.png', size: 3, type: 'image/png', data: 'QUJD' }], () => {});
+
+    view.setSendEnabled(false);
+    assert.equal(imageBtn.disabled, true);
+    assert.equal(doc.byId.interruptImages.children.length, 1);
+
+    view.setSendEnabled(true);
+    assert.equal(imageBtn.disabled, false);
+
+    // 等回執期間同樣停用
+    view.setBusy(true);
+    assert.equal(imageBtn.disabled, true);
+    view.setBusy(false);
+    assert.equal(imageBtn.disabled, false);
+    assert.equal(doc.byId.interruptImages.children.length, 1);
+});
 
 test('糾正 DOM：縮圖用 data URL 顯示，檔名只進屬性，不會被當成 HTML', () => {
     const { doc, view } = makeImageView();
@@ -1843,6 +2122,20 @@ test('糾正附圖：三種語言都有附圖相關的翻譯，佔位符與程�
             const found = (text.match(/\{\w+\}/g) || []).sort();
             assert.deepEqual(found, [...placeholders].sort(), `${name}: ${key} 的佔位符`);
         }
+    }
+});
+
+test('糾正待機：三種語言都有待機提示的翻譯，已不再使用的「草稿已清除」提示被移除', () => {
+    const locales = path.resolve(__dirname, '../../src/mcp_feedback_enhanced/web/locales');
+
+    for (const name of ['zh-TW', 'zh-CN', 'en']) {
+        const file = path.join(locales, name, 'translation.json');
+        const translation = JSON.parse(fs.readFileSync(file, 'utf8'));
+        const idle = translation.interrupt.hintIdle;
+        assert.equal(typeof idle, 'string', `${name}: interrupt.hintIdle 缺少翻譯`);
+        assert.ok(idle.length > 0, `${name}: interrupt.hintIdle 是空的`);
+        assert.deepEqual(idle.match(/\{\w+\}/g) || [], [], `${name}: interrupt.hintIdle 不該有佔位符`);
+        assert.equal(translation.interrupt.draftDiscarded, undefined, `${name}: draftDiscarded 應已移除`);
     }
 });
 

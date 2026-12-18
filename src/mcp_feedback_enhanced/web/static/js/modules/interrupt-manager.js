@@ -4,6 +4,11 @@
  *
  * 回饋送達後 AI 還在工作，使用者發現它走偏了：在糾正面板自己的輸入框發送「糾正」，
  * 回饋輸入框維持禁用，不與糾正混用。
+ * 伺服器支援糾正時面板常駐：AI 不在工作（等你回饋、新會話開始）時，發送按鈕、輸入框與
+ * 添加圖片按鈕一起停用（按鈕按不了就不能輸入）；輸入框裡已有的草稿（文字與圖片）原樣保留，
+ * 不會隨階段切換被隱藏或清掉，等 AI 下次開始工作時可以接著發。
+ * 面板位置跟著「現在能填哪一組」走：AI 工作中排在回饋輸入區之前，不在工作時排到它之後，
+ * 能填的那一組始終在最上面（靠 CSS order 換顯示順序，不搬動 DOM，焦點與草稿不受影響）。
  * 糾正由伺服器放進收件箱，Cursor 的 hook 在 AI 下一次工具調用之前把它交給 AI；
  * 沒有安裝 hook（或 AI 一直沒有再調用工具）時，AI 下一次調用 interactive_feedback
  * 會隨調用結果補發，不會丟失。
@@ -58,6 +63,12 @@
         expired: ['interrupt.status.expired', '已過期，未送達'],
         missing: ['interrupt.status.missing', '狀態未知']
     };
+
+    // AI 不在工作時的提示（面板仍顯示，只是不能發送）-> [翻譯 key, 繁中預設]
+    const IDLE_HINT = [
+        'interrupt.hintIdle',
+        'AI 目前沒有在工作：送出回饋、AI 開始工作後才能輸入並發送糾正；已寫的草稿會保留。'
+    ];
 
     /**
      * 翻譯；i18n 還沒載入或缺翻譯時用傳入的繁中預設字串
@@ -117,7 +128,7 @@
      * @param {Object} options
      *   - send(message) -> boolean：送出 WebSocket 訊息
      *   - view：{ showPanel, hidePanel, setHint(text), renderItems(items, onRevoke), setBusy(bool),
-     *            setImagesEnabled(bool), renderImages(images, onRemove) }
+     *            setSendEnabled(bool), setImagesEnabled(bool), renderImages(images, onRemove) }
      *   - getImageLimit() -> number：頁面「圖片大小限制」設定（位元組，0 表示不另外限制）
      *   - readFile(file) -> Promise<base64>：讀取圖片檔案，測試時替換
      *   - getText() -> string / clearText()：讀取、清空糾正輸入框
@@ -142,7 +153,9 @@
         this.setTimeoutFn = timers.setTimeout || window.setTimeout.bind(window);
         this.clearTimeoutFn = timers.clearTimeout || window.clearTimeout.bind(window);
 
-        // 是否處於「AI 工作中、可發送糾正」
+        // 伺服器是否支援糾正（capabilities.interrupt）：支援時面板常駐
+        this.supported = false;
+        // 是否處於「AI 工作中、可發送糾正」；不在工作中時面板仍顯示，只是不能發送
         this.working = false;
         this.items = [];
         // true / false / null（未知）：插話 hook 是否已安裝
@@ -164,7 +177,8 @@
      */
     InterruptManager.prototype.syncFromStatus = function(statusInfo) {
         const capabilities = (statusInfo && statusInfo.capabilities) || {};
-        const working = capabilities.interrupt === true && statusInfo.status === 'feedback_submitted';
+        this.supported = capabilities.interrupt === true;
+        const working = this.supported && statusInfo.status === 'feedback_submitted';
 
         // 舊版伺服器沒有這個能力：圖片入口隱藏，免得圖片被伺服器靜默丟掉
         this.imagesSupported = capabilities.interrupt_images === true;
@@ -188,8 +202,9 @@
         if (this.working !== working) {
             this.working = working;
             if (!working) {
+                // 回執可能再也等不到：發送按鈕要恢復。沒發送的糾正（文字與圖片）留在面板裡，
+                // 使用者可以繼續修改，等 AI 下次工作時再發
                 this.finishSubmit();
-                this.discardDraft();
             }
         }
         this.updatePolling();
@@ -202,21 +217,28 @@
      * 呼叫方須先確認伺服器支援糾正（capabilities.interrupt）。
      */
     InterruptManager.prototype.onFeedbackDelivered = function() {
+        this.supported = true;
         this.setWorking(true);
         this.render();
     };
 
     /**
-     * 渲染提示與糾正列表；面板只在 AI 工作中顯示
+     * 渲染提示與糾正列表；伺服器支援糾正時面板常駐，AI 不在工作時只停用發送
      */
     InterruptManager.prototype.render = function() {
-        if (!this.working) {
+        if (!this.supported) {
             this.view.hidePanel();
             return;
         }
-        this.view.setHint(this.hookInstalled === false ?
-            translate('interrupt.hintNoHook', '尚未安裝插話 hook：糾正會在 AI 下一次呼叫 interactive_feedback 時才送達。') :
-            translate('interrupt.hintHook', '糾正會在 AI 下一次執行工具（讀寫檔案、執行命令等）之前送達；無法打斷它正在生成的內容或正在執行的長時間命令。'));
+        let hint;
+        if (!this.working) {
+            hint = translatePair(IDLE_HINT);
+        } else if (this.hookInstalled === false) {
+            hint = translate('interrupt.hintNoHook', '尚未安裝插話 hook：糾正會在 AI 下一次呼叫 interactive_feedback 時才送達。');
+        } else {
+            hint = translate('interrupt.hintHook', '糾正會在 AI 下一次執行工具（讀寫檔案、執行命令等）之前送達；無法打斷它正在生成的內容或正在執行的長時間命令。');
+        }
+        this.view.setHint(hint);
         this.view.renderItems(this.items.map(function(item) {
             const imageCount = Number(item.image_count) || 0;
             return {
@@ -229,6 +251,7 @@
                     translate('interrupt.imageCount', '含 {count} 張圖片', { count: imageCount }) : ''
             };
         }), this.revoke.bind(this));
+        this.view.setSendEnabled(this.working);
         this.view.setImagesEnabled(this.imagesSupported);
         this.view.showPanel();
     };
@@ -238,6 +261,11 @@
      * 伺服器回執後才清空；等回執期間發送按鈕停用
      */
     InterruptManager.prototype.submit = function() {
+        if (!this.working) {
+            // 面板常駐，但伺服器只在回饋送出後才收糾正：不發送，草稿原樣保留
+            this.notify(translatePair(IDLE_HINT), 'warning');
+            return;
+        }
         const text = (this.getText() || '').trim();
         const hasImages = this.images.length > 0;
         if (!text && !hasImages) {
@@ -345,26 +373,11 @@
     };
 
     /**
-     * 離開「AI 工作中」時，輸入框裡還沒發送的糾正已經沒有對象可以糾正：
-     * 清掉並提示，免得下一輪冒出上一輪的舊內容
-     */
-    InterruptManager.prototype.discardDraft = function() {
-        const hadDraft = !!(this.getText() || '').trim() || this.images.length > 0;
-        this.clearText();
-        this.clearImages();
-        if (hadDraft) {
-            this.notify(translate('interrupt.draftDiscarded', '本輪已結束，未發送的糾正已清除'), 'info');
-        }
-    };
-
-    /**
      * 添加圖片（選擇檔案、貼上都走這裡）：逐張檢查類型、大小、張數與總量，
-     * 通過的讀成 base64；不合格的只提示並略過，不影響其他圖片
+     * 通過的讀成 base64；不合格的只提示並略過，不影響其他圖片。
+     * 管理器本身不限制階段（頁面在不能發送時已停用添加入口）；添加進來的圖片和文字一樣當作草稿保留
      */
     InterruptManager.prototype.addFiles = function(files) {
-        if (!this.working) {
-            return Promise.resolve();
-        }
         if (!this.imagesSupported) {
             this.notify(translate('interrupt.imageUnsupported', '目前的伺服器版本不支援糾正附圖，請重啟 MCP 服務後再試'), 'warning');
             return Promise.resolve();
@@ -426,10 +439,6 @@
             });
         })).then(function(loaded) {
             release();
-            // 讀取期間已經離開工作階段（AI 又調用了 interactive_feedback）：糾正沒有對象了
-            if (!self.working) {
-                return;
-            }
             loaded.forEach(function(image) {
                 if (self.images.length < MAX_IMAGES) {
                     self.images.push(image);
@@ -497,7 +506,7 @@
     };
 
     /**
-     * 新會話開始：糾正列表、輪詢與輸入狀態都作廢
+     * 新會話開始：上一輪的糾正列表與輪詢作廢；輸入框裡沒發送的草稿保留
      */
     InterruptManager.prototype.reset = function() {
         this.items = [];
@@ -525,6 +534,22 @@
         const imageInput = doc.getElementById('interruptImageInput');
         const imageList = doc.getElementById('interruptImages');
         const hasImageUi = !!(imageBtn && imageInput && imageList);
+
+        // 發送按鈕可不可用由兩個條件共同決定：是否在等伺服器回執（busy）、AI 是否在工作（canSend）。
+        // 輸入框與添加圖片按鈕跟著發送按鈕走：按鈕按不了的時候也不能輸入。
+        // 已經寫在裡面的草稿（文字與圖片）原樣保留，只是暫時不能改
+        let busy = false;
+        let canSend = true;
+        // 發送時焦點在輸入框：輸入框停用後焦點會丟，回執後要還回去
+        let refocusInput = false;
+        const updateSendButton = function() {
+            const disabled = busy || !canSend;
+            sendBtn.disabled = disabled;
+            input.disabled = disabled;
+            if (hasImageUi) {
+                imageBtn.disabled = disabled;
+            }
+        };
 
         return {
             showPanel: function() {
@@ -575,10 +600,35 @@
                 });
             },
             /**
-             * 等伺服器回執期間停用發送按鈕，防止連點重複發送
+             * 等伺服器回執期間停用發送按鈕與輸入框：防止連點重複發送，
+             * 也避免回執後清空輸入框時把這段時間新打的字一起清掉
              */
-            setBusy: function(busy) {
-                sendBtn.disabled = busy;
+            setBusy: function(on) {
+                if (on) {
+                    // 連續發兩條糾正時不必再點一次輸入框：記下發送時的焦點，回執後還回去
+                    refocusInput = doc.activeElement === input;
+                }
+                busy = on;
+                updateSendButton();
+                if (!on && refocusInput) {
+                    refocusInput = false;
+                    // 輸入框能用、而且沒有別的元素拿走焦點時才還回去，不搶使用者已經去別處的焦點
+                    const active = doc.activeElement;
+                    if (!input.disabled && (!active || active === doc.body)) {
+                        input.focus();
+                    }
+                }
+            },
+            /**
+             * AI 不在工作時停用發送，輸入框與添加圖片按鈕一起停用；
+             * 已有的草稿保留，下次能發送時可以接著改、接著發。
+             * 同時決定面板的位置：能發送（AI 工作中）時排在回饋輸入區之前，否則排到它之後，
+             * 讓「現在能填」的那一組始終在最上面（顯示順序由 CSS order 決定，不搬動 DOM）
+             */
+            setSendEnabled: function(enabled) {
+                canSend = enabled;
+                updateSendButton();
+                panel.classList.toggle('interrupt-panel-last', !enabled);
             },
             /**
              * 是否提供附圖入口；關閉時一併清掉縮圖
