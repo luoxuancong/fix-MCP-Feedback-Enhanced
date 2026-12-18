@@ -125,8 +125,10 @@ MAX_FEEDBACK_TIMEOUT = 604800
 # 请求超时（Cursor 约 120 秒，超过后调用以 -32001 报错，AI 随之把对话当成结束）。
 # 到点后返回「用户尚未回复」，让 AI 以「继续等待」暗号再次调用；会话、页面和用户
 # 已输入的草稿保持不变。环境变量设为 0 或负数则关闭，恢复按 timeout 整段等待。
+# 默认 45 秒：Cursor 与后台的长连接在单次调用静默超过约 60 秒后容易被链路重置
+# （socket_reset），Cursor 会自动重试并把重试计为新请求；窗口取 45 秒是为了留出余量。
 SOFT_TIMEOUT_ENV = "MCP_FEEDBACK_SOFT_TIMEOUT"
-DEFAULT_SOFT_TIMEOUT = 100
+DEFAULT_SOFT_TIMEOUT = 45
 MIN_SOFT_TIMEOUT = 10  # 过小的窗口会让 AI 以过高频率反复调用
 
 # 接续等待暗号：AI 收到「用户尚未回复」后以它作为 summary 再次调用，
@@ -494,7 +496,7 @@ def no_response_text(reason: str) -> str:
     或用户在客户端手动停止，对话才应该结束。
 
     纯等待没有需要汇报的内容，所以同时要求 AI 不必向用户说明：否则每个软超时窗口
-    （默认 100 秒）AI 都会多写一句话，聊天越拖越长，上下文也更快被压缩。
+    （默认 45 秒）AI 都会多写一句话，聊天越拖越长，上下文也更快被压缩。
 
     Args:
         reason: 没有拿到回馈的原因，原样带给 AI，方便事后从对话里看出发生了什么

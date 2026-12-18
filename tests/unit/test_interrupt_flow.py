@@ -12,6 +12,7 @@
 4. 日志只记数量，不记插话内容。
 """
 
+import base64
 import json
 import time
 from types import SimpleNamespace
@@ -21,6 +22,7 @@ from fastapi import WebSocketDisconnect
 from fastapi.testclient import TestClient
 
 from mcp_feedback_enhanced.web import main as web_main
+from mcp_feedback_enhanced.web.models import feedback_session as session_module
 from mcp_feedback_enhanced.web.models.feedback_session import (
     INTERRUPT_HISTORY_LIMIT,
     CleanupReason,
@@ -29,6 +31,16 @@ from mcp_feedback_enhanced.web.models.feedback_session import (
 )
 from mcp_feedback_enhanced.web.routes.main_routes import handle_websocket_message
 from mcp_feedback_enhanced.web.utils import interrupt_inbox as inbox
+
+
+# 纠正附带的图片：服务端只按文件头识别类型，不解码图片
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+IMG = {
+    "name": "shot.png",
+    "size": len(PNG),
+    "type": "image/png",
+    "data": base64.b64encode(PNG).decode("ascii"),
+}
 
 
 class FakeWebSocket:
@@ -100,6 +112,35 @@ class TestSessionAcceptsInterruptOnlyWhileAIIsWorking:
             (item["id"], "pending")
         ]
         assert isinstance(info["interrupt_hook_installed"], bool)
+
+    @pytest.mark.asyncio
+    async def test_status_announces_image_support_and_reports_only_image_counts(
+        self, session
+    ):
+        await submit(session)
+        session.post_interrupt("看图", [IMG])
+
+        info = session.get_status_info()
+
+        assert info["capabilities"]["interrupt_images"] is True
+        # 页面只拿到张数：图片内容与文件名都不进状态消息
+        assert set(info["interrupts"][0]) == {
+            "id",
+            "text",
+            "created_at",
+            "image_count",
+            "status",
+        }
+        assert info["interrupts"][0]["image_count"] == 1
+
+    @pytest.mark.asyncio
+    async def test_image_only_interrupt_is_accepted(self, session):
+        await submit(session)
+
+        item = session.post_interrupt("", [IMG])
+
+        assert item["text"] == ""
+        assert item["image_count"] == 1
 
     def test_rejected_while_waiting_for_user(self, session):
         """还在等用户回复：用户应该直接提交回馈，而不是发插话"""
@@ -180,6 +221,44 @@ class TestWebSocketMessages:
 
         await handle_websocket_message(
             env.manager, session, {"type": "submit_interrupt", **payload}
+        )
+
+        assert session.websocket.last("interrupt_rejected")["reason"] == reason
+        assert session.interrupts == []
+
+    @pytest.mark.asyncio
+    async def test_submit_interrupt_with_images(self, env, session):
+        await submit(session)
+
+        await handle_websocket_message(
+            env.manager,
+            session,
+            {"type": "submit_interrupt", "text": "看图", "images": [IMG, IMG]},
+        )
+
+        reply = session.websocket.last("interrupt_posted")
+        assert reply["item"]["image_count"] == 2
+        assert reply["interrupts"][0]["image_count"] == 2
+        assert "images" not in reply["item"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("images", "reason"),
+        [
+            ([{"data": "!!!"}], "bad_image"),
+            ("not a list", "bad_image"),
+            ([IMG] * (inbox.INTERRUPT_MAX_IMAGES + 1), "too_many_images"),
+        ],
+    )
+    async def test_bad_images_are_rejected_with_a_reason(
+        self, env, session, images, reason
+    ):
+        await submit(session)
+
+        await handle_websocket_message(
+            env.manager,
+            session,
+            {"type": "submit_interrupt", "text": "x", "images": images},
         )
 
         assert session.websocket.last("interrupt_rejected")["reason"] == reason
@@ -293,6 +372,34 @@ class TestCrossSiteCannotWriteToInbox:
         assert [i["text"] for i in session.interrupts] == ["同源插话"]
 
 
+class TestInterruptImagesOverWebSocket:
+    """图片随 JSON 帧经真实 WebSocket 发来：覆盖序列化、路由、落盘整条链路"""
+
+    @pytest.mark.asyncio
+    async def test_images_sent_over_websocket_are_saved_for_the_ai(self, env, session):
+        await submit(session)
+        client = TestClient(env.manager.app)
+        origin = f"http://127.0.0.1:{env.manager.port}"
+
+        with client.websocket_connect("/ws", headers={"Origin": origin}) as ws:
+            assert ws.receive_json()["type"] == "connection_established"
+            ws.send_json({"type": "submit_interrupt", "text": "看图", "images": [IMG]})
+            replies = []
+            while not replies or replies[-1]["type"] not in (
+                "interrupt_posted",
+                "interrupt_rejected",
+            ):
+                replies.append(ws.receive_json())
+
+        reply = replies[-1]
+        assert reply["type"] == "interrupt_posted", replies
+        assert reply["item"]["image_count"] == 1
+        # 图片落在收件箱里；回执只带张数，不带图片内容
+        inbox_dir = inbox.project_inbox_dir(session.project_directory)
+        assert len(list(inbox_dir.glob("*.img1.png"))) == 1
+        assert IMG["data"] not in json.dumps(reply)
+
+
 class TestFallbackDelivery:
     """hook 没来得及送达的插话，在 AI 下一次调用时补发"""
 
@@ -320,6 +427,61 @@ class TestFallbackDelivery:
         # 只补发一次：下一次调用回到正常等待
         with pytest.raises(SoftTimeoutError):
             await launch(env, "又一次")
+
+    @pytest.mark.asyncio
+    async def test_new_call_delivers_the_images_with_the_fallback(self, env, box):
+        env.manager.create_session(env.project_dir, "上一轮")
+        old = env.manager.get_current_session()
+        await old.submit_feedback("好的", [], {})
+        old.post_interrupt("看这张图", [IMG])
+        await old.wait_for_feedback(5, keep_alive_on_timeout=True)
+
+        result = await launch(env, "做完了")
+
+        assert "附带 1 张图片" in result["interactive_feedback"]
+        assert len(result["images"]) == 1
+        assert result["images"][0]["data"] == PNG
+
+    @pytest.mark.asyncio
+    async def test_image_only_interrupt_is_delivered_by_the_fallback(self, env, box):
+        env.manager.create_session(env.project_dir, "上一轮")
+        old = env.manager.get_current_session()
+        await old.submit_feedback("好的", [], {})
+        old.post_interrupt("", [IMG])
+        await old.wait_for_feedback(5, keep_alive_on_timeout=True)
+
+        result = await launch(env, "做完了")
+
+        assert "只发来 1 张图片" in result["interactive_feedback"]
+        assert len(result["images"]) == 1
+
+    @pytest.mark.asyncio
+    async def test_fallback_images_ignore_the_default_image_size_limit(
+        self, env, box, monkeypatch
+    ):
+        """图片在发送时已按自己的上限校验过：补发时不能再被回馈的默认大小限制静默丢掉"""
+        monkeypatch.setattr(session_module, "MAX_IMAGE_SIZE", 8)
+        env.manager.create_session(env.project_dir, "上一轮")
+        old = env.manager.get_current_session()
+        await old.submit_feedback("好的", [], {})
+        old.post_interrupt("看这张图", [IMG])
+        await old.wait_for_feedback(5, keep_alive_on_timeout=True)
+
+        result = await launch(env, "做完了")
+
+        assert len(result["images"]) == 1
+
+    @pytest.mark.asyncio
+    async def test_images_ride_along_after_the_feedbacks_own_images(self, env, session):
+        await session.submit_feedback("原来的回复", [{**IMG, "name": "own.png"}], {})
+        session.post_interrupt("补充一个纠正", [IMG])
+
+        result = await launch(env, "新的摘要")
+
+        names = [i["name"] for i in result["images"]]
+        assert len(names) == 2
+        assert names[0] == "own.png"
+        assert names[1].endswith(".img1.png")
 
     @pytest.mark.asyncio
     async def test_hook_consumed_interrupt_is_not_delivered_again(self, env, box):

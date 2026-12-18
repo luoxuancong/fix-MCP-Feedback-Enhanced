@@ -385,7 +385,12 @@ class WebFeedbackSession:
             "pending_send": self._pending_send_info(),
             # 服务端支持的新功能：页面据此决定是否启用对应界面。旧版服务端没有这个
             # 字段，页面就按旧行为（提交即送达、已提交后不能再输入）处理
-            "capabilities": {"retract_window": True, "interrupt": True},
+            "capabilities": {
+                "retract_window": True,
+                "interrupt": True,
+                # 糾正可以附帶圖片；舊版伺服器沒有這個鍵，頁面據此隱藏圖片入口
+                "interrupt_images": True,
+            },
             # AI 干活期间用户发来的插话及其送达状态；hook 是否装好决定页面怎么提示
             "interrupts": self.get_interrupt_infos(),
             "interrupt_hook_installed": self._interrupt_hook_installed(),
@@ -990,22 +995,28 @@ class WebFeedbackSession:
             await self._notify_feedback_submitted()
         return committed
 
-    def post_interrupt(self, text: str) -> dict[str, Any]:
+    def post_interrupt(
+        self, text: str, images: list[dict[str, Any]] | None = None
+    ) -> dict[str, Any]:
         """AI 干活期間用戶發來的糾正：放進收件箱，由 hook 在 AI 下一次工具調用時送達
 
         只在回饋已經交給 AI 之後接受（FEEDBACK_SUBMITTED）：等待中的會話，用戶應當
         直接提交回饋；會話已結束的，糾正沒有對象可送。
 
+        Args:
+            images: 糾正附帶的圖片（與回饋的圖片同格式，data 為 base64）
+
         Returns:
-            新插話的信息：id、text、created_at
+            新插話的信息：id、text、created_at、image_count
 
         Raises:
-            InterruptRejected: not_submitted（時機不對）、empty、too_long、too_many
+            InterruptRejected: not_submitted（時機不對）、empty、too_long、too_many，
+                以及圖片不合格的 bad_image、too_many_images、image_too_large
         """
         if self._cleanup_done or self.status != SessionStatus.FEEDBACK_SUBMITTED:
             raise interrupt_inbox.InterruptRejected("not_submitted")
         item = interrupt_inbox.post_interrupt(
-            self.project_directory, text, self.session_id
+            self.project_directory, text, self.session_id, images
         )
         self._remember_interrupts([item])
         return item
@@ -1019,7 +1030,16 @@ class WebFeedbackSession:
         self._remember_interrupts(items)
 
     def _remember_interrupts(self, items: list[dict[str, Any]]) -> None:
-        self.interrupts.extend(items)
+        # 只记页面要显示的字段：图片的内容与文件名不进内存历史，也不发给页面
+        self.interrupts.extend(
+            {
+                "id": item["id"],
+                "text": item["text"],
+                "created_at": item.get("created_at", 0),
+                "image_count": item.get("image_count", len(item.get("images") or [])),
+            }
+            for item in items
+        )
         del self.interrupts[:-INTERRUPT_HISTORY_LIMIT]
 
     def get_interrupt_infos(self) -> list[dict[str, Any]]:

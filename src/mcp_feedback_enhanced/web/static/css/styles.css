@@ -1580,6 +1580,64 @@ h3.combined-section-title {
     flex-shrink: 0;
 }
 
+/* 發送與添加圖片兩個按鈕豎排在輸入框右側 */
+.interrupt-actions {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    flex-shrink: 0;
+}
+
+/* 糾正附帶的圖片：縮圖列表（空時隱藏），縮圖下方一個小按鈕移除 */
+.interrupt-images {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 10px;
+}
+
+.interrupt-images:empty {
+    display: none;
+}
+
+.interrupt-image {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    width: 72px;
+}
+
+.interrupt-image img {
+    width: 72px;
+    height: 72px;
+    object-fit: cover;
+    border: 1px solid var(--border-color);
+    border-radius: 4px;
+    background: var(--surface-color);
+}
+
+.interrupt-image-remove {
+    padding: 0 8px;
+    border: 1px solid var(--border-color);
+    border-radius: 4px;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 12px;
+    cursor: pointer;
+}
+
+.interrupt-image-remove:hover {
+    background: var(--surface-color);
+}
+
+/* 已發送的糾正列表裡「含 N 張圖片」的標記 */
+.interrupt-item-images {
+    flex-shrink: 0;
+    font-size: 12px;
+    color: var(--text-secondary);
+}
+
 @media (max-width: 768px) {
     .pending-send-bar {
         flex-direction: column;
@@ -1593,6 +1651,11 @@ h3.combined-section-title {
     .interrupt-compose {
         flex-direction: column;
         align-items: stretch;
+    }
+
+    .interrupt-actions {
+        flex-direction: row;
+        justify-content: flex-end;
     }
 }
 

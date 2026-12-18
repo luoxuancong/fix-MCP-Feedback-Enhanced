@@ -756,7 +756,7 @@ async def handle_websocket_message(manager: "WebUIManager", session, data: dict)
         # AI 干活期間的糾正：放進收件箱，等 hook 在 AI 下一次工具調用時送達。
         # 文字只在本服務進程內落盤，不經任何 HTTP 端點；WebSocket 連線本身已做過 Origin 校驗
         try:
-            item = session.post_interrupt(data.get("text") or "")
+            item = session.post_interrupt(data.get("text") or "", data.get("images"))
         except InterruptRejected as e:
             await session._send_json({"type": "interrupt_rejected", "reason": e.reason})
         else:

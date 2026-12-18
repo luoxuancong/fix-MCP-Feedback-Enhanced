@@ -11,6 +11,7 @@
 4. interactive_feedback 工具本身不被拦截；过期的插话不再送达；项目之间互不串扰。
 """
 
+import base64
 import json
 import os
 import shutil
@@ -575,3 +576,365 @@ class TestHookScript:
             # 清掉这一轮的记录，下一轮重新发（避免 pending 数量上限）
             for path in project_dir().iterdir():
                 path.unlink()
+
+
+# ---------------------------------------------------------------- 插话附带图片
+
+# 各格式最小的「文件头」：服务端只按文件头识别类型，不解码图片
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+JPG = b"\xff\xd8\xff\xe0" + b"\x00" * 16
+GIF = b"GIF89a" + b"\x00" * 16
+WEBP = b"RIFF\x24\x00\x00\x00WEBPVP8 " + b"\x00" * 16
+
+
+def image(raw: bytes = PNG, name: str = "shot.png") -> dict:
+    """页面传来的图片；name 只用来展示，类型以文件头为准"""
+    return {
+        "name": name,
+        "size": len(raw),
+        "type": "image/png",
+        "data": base64.b64encode(raw).decode("ascii"),
+    }
+
+
+def image_files() -> list[str]:
+    """收件箱里的图片文件名"""
+    return sorted(n for n in os.listdir(project_dir()) if ".img" in n)
+
+
+class TestInterruptImages:
+    def test_images_are_saved_next_to_the_record(self, box):
+        item = inbox.post_interrupt(PROJECT, "看这张图", "sess-1", [image()])
+
+        assert item["image_count"] == 1
+        name = f"{item['id']}.img1.png"
+        assert sorted(os.listdir(project_dir())) == sorted([f"{item['id']}.json", name])
+        assert (project_dir() / name).read_bytes() == PNG
+        record = json.loads(
+            (project_dir() / f"{item['id']}.json").read_text(encoding="utf-8")
+        )
+        assert record["images"] == [{"file": name, "size": len(PNG)}]
+        # 图片内容只在图片文件里，记录里没有
+        assert base64.b64encode(PNG).decode("ascii") not in json.dumps(record)
+
+    @pytest.mark.parametrize(
+        ("raw", "ext"), [(PNG, "png"), (JPG, "jpg"), (GIF, "gif"), (WEBP, "webp")]
+    )
+    def test_type_comes_from_the_file_header_not_from_the_name(self, box, raw, ext):
+        item = inbox.post_interrupt(
+            PROJECT, "x", images=[image(raw, name="../../evil.exe")]
+        )
+
+        assert image_files() == [f"{item['id']}.img1.{ext}"]
+
+    def test_images_are_numbered_in_order(self, box):
+        item = inbox.post_interrupt(
+            PROJECT, "x", images=[image(PNG), image(JPG), image(GIF)]
+        )
+
+        assert image_files() == [
+            f"{item['id']}.img1.png",
+            f"{item['id']}.img2.jpg",
+            f"{item['id']}.img3.gif",
+        ]
+
+    def test_image_only_interrupt_is_accepted(self, box):
+        item = inbox.post_interrupt(PROJECT, "   ", images=[image()])
+
+        assert item["text"] == ""
+        assert item["image_count"] == 1
+
+    @pytest.mark.parametrize("images", [None, [], {}, ""])
+    def test_no_text_and_no_image_is_still_empty(self, box, images):
+        with pytest.raises(inbox.InterruptRejected) as exc:
+            inbox.post_interrupt(PROJECT, "  ", images=images)
+
+        assert exc.value.reason == "empty"
+
+    def test_data_url_prefix_is_tolerated(self, box):
+        data = "data:image/png;base64," + base64.b64encode(PNG).decode("ascii")
+
+        item = inbox.post_interrupt(PROJECT, "x", images=[{"data": data}])
+
+        assert (project_dir() / f"{item['id']}.img1.png").read_bytes() == PNG
+
+    @pytest.mark.parametrize(
+        "images",
+        [
+            "not a list",
+            {"data": "x"},
+            ["str-instead-of-dict"],
+            [{}],
+            [{"data": None}],
+            [{"data": 123}],
+            [{"data": ""}],
+            [{"data": "!!!not base64!!!"}],
+            [{"data": "data:image/png;base64,"}],
+            [{"data": base64.b64encode(b"MZ\x90\x00 an exe, not an image").decode()}],
+            [{"data": base64.b64encode(b"<svg onload=alert(1)></svg>").decode()}],
+        ],
+    )
+    def test_invalid_images_are_rejected_as_bad_image(self, box, images):
+        with pytest.raises(inbox.InterruptRejected) as exc:
+            inbox.post_interrupt(PROJECT, "x", images=images)
+
+        assert exc.value.reason == "bad_image"
+        assert not project_dir().exists() or os.listdir(project_dir()) == []
+
+    def test_too_many_images(self, box):
+        images = [image() for _ in range(inbox.INTERRUPT_MAX_IMAGES + 1)]
+
+        with pytest.raises(inbox.InterruptRejected) as exc:
+            inbox.post_interrupt(PROJECT, "x", images=images)
+        assert exc.value.reason == "too_many_images"
+
+        # 刚好到上限可以
+        inbox.post_interrupt(PROJECT, "x", images=images[:-1])
+
+    def test_single_image_size_limit(self, box, monkeypatch):
+        monkeypatch.setattr(inbox, "INTERRUPT_MAX_IMAGE_BYTES", len(PNG))
+
+        inbox.post_interrupt(PROJECT, "刚好", images=[image(PNG)])
+        with pytest.raises(inbox.InterruptRejected) as exc:
+            inbox.post_interrupt(PROJECT, "多一个字节", images=[image(PNG + b"\x00")])
+        assert exc.value.reason == "image_too_large"
+
+    def test_total_size_limit(self, box, monkeypatch):
+        monkeypatch.setattr(inbox, "INTERRUPT_MAX_TOTAL_IMAGE_BYTES", len(PNG) * 2)
+
+        inbox.post_interrupt(PROJECT, "两张刚好", images=[image(), image()])
+        with pytest.raises(inbox.InterruptRejected) as exc:
+            inbox.post_interrupt(
+                PROJECT, "三张超了", images=[image(), image(), image()]
+            )
+        assert exc.value.reason == "image_too_large"
+
+    def test_rejected_post_leaves_nothing_behind(self, box):
+        """多张图里有一张不合格：整条拒绝，已经通过检查的那几张也不会落盘"""
+        with pytest.raises(inbox.InterruptRejected):
+            inbox.post_interrupt(PROJECT, "x", images=[image(PNG), {"data": "!!!"}])
+
+        assert not project_dir().exists() or os.listdir(project_dir()) == []
+
+    def test_failed_record_write_removes_the_saved_images(self, box, monkeypatch):
+        def boom(*_args, **_kwargs):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(inbox.os, "replace", boom)
+
+        with pytest.raises(OSError, match="disk full"):
+            inbox.post_interrupt(PROJECT, "x", images=[image()])
+
+        assert image_files() == []
+
+    def test_claim_pending_returns_the_image_names(self, box):
+        item = inbox.post_interrupt(PROJECT, "看图", images=[image(PNG), image(JPG)])
+
+        claimed = inbox.claim_pending(PROJECT)
+
+        assert claimed[0]["images"] == [
+            f"{item['id']}.img1.png",
+            f"{item['id']}.img2.jpg",
+        ]
+
+    def test_claim_pending_only_lists_images_that_still_exist(self, box):
+        """补发文字里写的张数要与实际附上的一致：文件不在了的不算"""
+        item = inbox.post_interrupt(PROJECT, "x", images=[image(PNG), image(JPG)])
+        (project_dir() / f"{item['id']}.img1.png").unlink()
+
+        claimed = inbox.claim_pending(PROJECT)
+
+        assert claimed[0]["images"] == [f"{item['id']}.img2.jpg"]
+
+    def test_claim_pending_drops_an_item_with_nothing_left_to_deliver(self, box):
+        """没写文字、图片文件也都不在了：与 hook 一致，不补发一条空消息"""
+        item = inbox.post_interrupt(PROJECT, "", images=[image()])
+        (project_dir() / f"{item['id']}.img1.png").unlink()
+
+        assert inbox.claim_pending(PROJECT) == []
+        # 记录照常被处理掉，不会反复出现
+        assert inbox.get_statuses(PROJECT, [item["id"]])[item["id"]] == "fallback"
+
+    def test_image_only_item_is_claimed_for_the_fallback(self, box):
+        item = inbox.post_interrupt(PROJECT, "", images=[image()])
+
+        claimed = inbox.claim_pending(PROJECT)
+
+        assert [c["id"] for c in claimed] == [item["id"]]
+        assert claimed[0]["text"] == ""
+        assert claimed[0]["images"] == [f"{item['id']}.img1.png"]
+
+    def test_tampered_image_names_in_a_record_are_ignored(self, box):
+        """记录是磁盘上的文件：里面的文件名不能把读取引向收件箱以外，或别的插话的图片"""
+        victim = inbox.post_interrupt(PROJECT, "别人的", images=[image(GIF)])
+        item_id = old_id(10)
+        directory = project_dir()
+        (directory / f"{item_id}.img1.png").write_bytes(PNG)
+        record = {
+            "id": item_id,
+            "text": "被篡改的记录",
+            "images": [
+                {"file": f"{item_id}.img1.png"},  # 合法
+                {"file": "../../secret.png"},  # 路径穿越
+                {"file": f"{victim['id']}.img1.gif"},  # 别的插话的图片
+                {"file": f"{item_id}.img1.exe"},  # 扩展名不对
+                {"file": 123},
+                "nonsense",
+            ],
+        }
+        (directory / f"{item_id}.json").write_text(json.dumps(record), encoding="utf-8")
+
+        claimed = {c["id"]: c for c in inbox.claim_pending(PROJECT)}
+
+        assert claimed[item_id]["images"] == [f"{item_id}.img1.png"]
+
+    def test_load_images_reads_files_and_skips_missing_ones(self, box):
+        item = inbox.post_interrupt(PROJECT, "x", images=[image(PNG), image(JPG)])
+        claimed = inbox.claim_pending(PROJECT)
+        (project_dir() / f"{item['id']}.img1.png").unlink()
+
+        loaded = inbox.load_images(PROJECT, claimed)
+
+        assert loaded == [
+            {"name": f"{item['id']}.img2.jpg", "data": JPG, "size": len(JPG)}
+        ]
+
+    def test_revoke_removes_the_images_at_once(self, box):
+        item = inbox.post_interrupt(PROJECT, "发错了", images=[image(), image(JPG)])
+        assert len(image_files()) == 2
+
+        assert inbox.revoke(PROJECT, item["id"]) == "revoked"
+
+        assert image_files() == []
+
+    def test_images_of_a_delivered_item_are_kept_for_the_ai_to_read(self, box):
+        item = inbox.post_interrupt(PROJECT, "x", images=[image()])
+        inbox.claim_pending(PROJECT)
+
+        inbox.post_interrupt(PROJECT, "触发一次清理")
+
+        assert f"{item['id']}.img1.png" in image_files()
+
+    def test_old_images_are_cleaned_by_age_even_without_a_record(self, box):
+        ancient = old_id(inbox.FINISHED_KEEP_SECONDS + inbox.INTERRUPT_TTL_SECONDS + 60)
+        recent = old_id(60, "cafebabe")
+        directory = project_dir()
+        directory.mkdir(parents=True)
+        (directory / f"{ancient}.img1.png").write_bytes(PNG)  # 孤儿
+        (directory / f"{recent}.img1.png").write_bytes(PNG)
+
+        inbox.post_interrupt(PROJECT, "触发一次清理")
+
+        assert image_files() == [f"{recent}.img1.png"]
+
+    def test_files_that_only_look_like_images_are_left_alone(self, box):
+        """清理只认 <id>.img<序号>.<扩展名>，不动收件箱里别的文件"""
+        ancient = old_id(inbox.FINISHED_KEEP_SECONDS + inbox.INTERRUPT_TTL_SECONDS + 60)
+        directory = project_dir()
+        directory.mkdir(parents=True)
+        bystander = directory / f"{ancient}.img1.txt"
+        bystander.write_bytes(b"not ours")
+
+        inbox.post_interrupt(PROJECT, "触发一次清理")
+
+        assert bystander.exists()
+
+
+class TestFormatFallbackImages:
+    def test_images_are_described_as_attached_to_the_feedback(self):
+        text = inbox.format_fallback_feedback(
+            [{"text": "看图", "images": ["a.png", "b.png"]}]
+        )
+
+        assert "看图" in text
+        assert "附带 2 张图片" in text
+
+    def test_image_only_item_says_so(self):
+        text = inbox.format_fallback_feedback([{"text": "", "images": ["a.png"]}])
+
+        assert "只发来 1 张图片" in text
+
+    def test_each_numbered_item_describes_its_own_images(self):
+        text = inbox.format_fallback_feedback(
+            [{"text": "甲", "images": ["a.png"]}, {"text": "乙"}]
+        )
+
+        assert "1. 甲\n（附带 1 张图片" in text
+        assert "2. 乙" in text
+
+    def test_items_without_images_are_unchanged(self):
+        assert "附带" not in inbox.format_fallback_feedback([{"text": "纯文字"}])
+
+
+@needs_node
+class TestHookImages:
+    def test_message_lists_absolute_image_paths(self, box):
+        item = inbox.post_interrupt(
+            PROJECT, "看这张截图", images=[image(PNG), image(JPG)]
+        )
+
+        _, out, _ = run_hook("pre", hook_input())
+
+        message = json.loads(out)["user_message"]
+        assert "看这张截图" in message
+        assert "附带 2 张图片" in message
+        for name in (f"{item['id']}.img1.png", f"{item['id']}.img2.jpg"):
+            assert str(project_dir() / name) in message
+            assert (project_dir() / name).exists()
+
+    def test_image_only_interrupt_is_delivered(self, box):
+        item = inbox.post_interrupt(PROJECT, "", images=[image()])
+
+        _, out, _ = run_hook("post", hook_input())
+
+        context = json.loads(out)["additional_context"]
+        assert "只发来图片" in context
+        assert f"{item['id']}.img1.png" in context
+        assert inbox.get_statuses(PROJECT, [item["id"]])[item["id"]] == "consumed"
+
+    def test_tampered_names_and_missing_files_are_not_listed(self, box):
+        item_id = old_id(10)
+        other_id = old_id(20, "cafebabe")
+        directory = project_dir()
+        directory.mkdir(parents=True)
+        (directory / f"{item_id}.img1.png").write_bytes(PNG)
+        # 下面两个文件真实存在：名字不合规矩的，不能因为「文件在」就被列出去
+        (directory / f"{other_id}.img1.png").write_bytes(PNG)
+        (directory.parent / "secret.png").write_bytes(PNG)
+        record = {
+            "id": item_id,
+            "text": "带图",
+            "images": [
+                {"file": f"{item_id}.img1.png"},  # 合法且存在
+                {"file": f"{item_id}.img2.png"},  # 合法，但文件不在了
+                {"file": "../secret.png"},  # 路径穿越，目标文件存在
+                {"file": f"{other_id}.img1.png"},  # 别的插话的图片，文件存在
+                {"file": 5},
+            ],
+        }
+        (directory / f"{item_id}.json").write_text(json.dumps(record), encoding="utf-8")
+
+        _, out, _ = run_hook("post", hook_input())
+
+        context = json.loads(out)["additional_context"]
+        assert "附带 1 张图片" in context
+        assert f"{item_id}.img1.png" in context
+        assert "secret" not in context
+        assert "img2" not in context
+        assert "cafebabe" not in context
+
+    def test_record_with_no_text_and_no_usable_image_is_dropped(self, box):
+        """文字是空的、图片文件又都不在了：没有东西可送，不能送一条空消息"""
+        item_id = old_id(10)
+        directory = project_dir()
+        directory.mkdir(parents=True)
+        record = {
+            "id": item_id,
+            "text": "",
+            "images": [{"file": f"{item_id}.img1.png"}],
+        }
+        (directory / f"{item_id}.json").write_text(json.dumps(record), encoding="utf-8")
+
+        _, out, _ = run_hook("post", hook_input())
+
+        assert json.loads(out) == {}

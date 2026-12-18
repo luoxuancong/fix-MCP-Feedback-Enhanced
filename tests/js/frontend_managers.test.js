@@ -41,6 +41,18 @@ const TRANSLATIONS = {
     'interrupt.revoke': 'REVOKE_BTN',
     'interrupt.status.pending': 'ST_PENDING',
     'interrupt.status.consumed': 'ST_CONSUMED',
+    'interrupt.imageRemove': 'IMG_REMOVE',
+    'interrupt.imageOnly': 'IMG_ONLY',
+    'interrupt.imageCount': 'IMG_COUNT {count}',
+    'interrupt.imageLimit': 'IMG_LIMIT {max}',
+    'interrupt.imageTypeUnsupported': 'IMG_TYPE {filename}',
+    'interrupt.imageTotalTooLarge': 'IMG_TOTAL {limit}',
+    'interrupt.imageUnsupported': 'IMG_UNSUPPORTED',
+    'interrupt.badImage': 'BAD_IMAGE',
+    'interrupt.tooManyImages': 'TOO_MANY_IMAGES',
+    'interrupt.imageTooLarge': 'IMAGE_TOO_LARGE',
+    'fileUpload.fileSizeExceeded': 'FILE_TOO_BIG {limit} {filename}',
+    'fileUpload.processingFailed': 'PROCESS_FAILED',
 };
 
 /**
@@ -565,6 +577,10 @@ function makeInterrupt(overrides = {}) {
         panelVisible: false,
         hint: '',
         rendered: null,
+        // 附圖：入口是否開啟、最近一次渲染的縮圖、縮圖渲染次數
+        imagesEnabled: null,
+        imagesRendered: null,
+        imageRenders: 0,
     };
     const view = {
         showPanel() {
@@ -582,6 +598,14 @@ function makeInterrupt(overrides = {}) {
         setBusy(on) {
             state.busyCalls.push(on);
         },
+        setImagesEnabled(on) {
+            state.imagesEnabled = on;
+        },
+        renderImages(images, onRemove) {
+            // 複製一份：管理器會原地增刪自己的陣列，不複製的話先前的快照會跟著變
+            state.imagesRendered = { images: images.slice(), onRemove };
+            state.imageRenders++;
+        },
     };
     const manager = new InterruptManager({
         send: (message) => {
@@ -598,6 +622,8 @@ function makeInterrupt(overrides = {}) {
         requestStatus: () => {
             state.statusRequests++;
         },
+        getImageLimit: () => overrides.imageLimit || 0,
+        readFile: overrides.readFile || ((file) => Promise.resolve(`B64:${file.name}`)),
         timers: timers.api,
     });
     return { manager, timers, state };
@@ -973,6 +999,410 @@ test('糾正：忽略不認識的訊息類型', () => {
     same(state.notices, []);
 });
 
+// ---------------------------------------------------------------- 糾正附圖
+
+// 伺服器支援糾正附圖時多一個能力標記；WORKING_STATUS 代表還不認識附圖的舊版伺服器
+const IMAGE_STATUS = {
+    ...WORKING_STATUS,
+    capabilities: { interrupt: true, interrupt_images: true },
+};
+const MB = 1024 * 1024;
+
+function fakeFile(name, size, type = 'image/png') {
+    return { name, size, type };
+}
+
+test('糾正附圖：伺服器告知支援時開啟附圖入口，舊版伺服器不開', () => {
+    const modern = makeInterrupt();
+    modern.manager.syncFromStatus(IMAGE_STATUS);
+    assert.equal(modern.state.imagesEnabled, true);
+
+    const legacy = makeInterrupt();
+    legacy.manager.syncFromStatus(WORKING_STATUS);
+    assert.equal(legacy.state.imagesEnabled, false);
+
+    // 同一個頁面連上重啟後的新伺服器：入口跟著開
+    legacy.manager.syncFromStatus(IMAGE_STATUS);
+    assert.equal(legacy.state.imagesEnabled, true);
+});
+
+test('糾正附圖：舊版伺服器上添加圖片只提示，不收下圖片', async () => {
+    const { manager, state } = makeInterrupt();
+    manager.syncFromStatus(WORKING_STATUS);
+
+    await manager.addFiles([fakeFile('a.png', 1000)]);
+
+    same(state.notices, [['IMG_UNSUPPORTED', 'warning']]);
+    assert.equal(manager.images.length, 0);
+});
+
+test('糾正附圖：不在 AI 工作階段時忽略添加', async () => {
+    const { manager, state } = makeInterrupt();
+    manager.syncFromStatus({ ...IMAGE_STATUS, status: 'waiting' });
+
+    await manager.addFiles([fakeFile('a.png', 1000)]);
+
+    assert.equal(manager.images.length, 0);
+    same(state.notices, []);
+});
+
+test('糾正附圖：添加的圖片讀成 base64 並渲染縮圖', async () => {
+    const { manager, state } = makeInterrupt();
+    manager.syncFromStatus(IMAGE_STATUS);
+
+    await manager.addFiles([fakeFile('a.png', 1000), fakeFile('b.jpg', 2000, 'image/jpeg')]);
+
+    same(state.imagesRendered.images, [
+        { name: 'a.png', size: 1000, type: 'image/png', data: 'B64:a.png' },
+        { name: 'b.jpg', size: 2000, type: 'image/jpeg', data: 'B64:b.jpg' },
+    ]);
+});
+
+test('糾正附圖：可以移除單張圖片，越界的索引不處理', async () => {
+    const { manager, state } = makeInterrupt();
+    manager.syncFromStatus(IMAGE_STATUS);
+    await manager.addFiles([fakeFile('a.png', 1000), fakeFile('b.png', 2000)]);
+
+    state.imagesRendered.onRemove(0);
+    same(
+        state.imagesRendered.images.map((image) => image.name),
+        ['b.png']
+    );
+
+    const renders = state.imageRenders;
+    state.imagesRendered.onRemove(5);
+    state.imagesRendered.onRemove(-1);
+    assert.equal(manager.images.length, 1);
+    assert.equal(state.imageRenders, renders);
+});
+
+test('糾正附圖：不支援的類型只提示並略過，其他圖片照常添加', async () => {
+    const { manager, state } = makeInterrupt();
+    manager.syncFromStatus(IMAGE_STATUS);
+
+    await manager.addFiles([fakeFile('a.svg', 100, 'image/svg+xml'), fakeFile('b.png', 100)]);
+
+    same(state.notices, [['IMG_TYPE a.svg', 'warning']]);
+    same(
+        manager.images.map((image) => image.name),
+        ['b.png']
+    );
+});
+
+test('糾正附圖：單張大小取頁面「圖片大小限制」與 5 MB 中較小的一個', async () => {
+    // 頁面限制 1 MB：2 MB 的被擋
+    let ctx = makeInterrupt({ imageLimit: MB });
+    ctx.manager.syncFromStatus(IMAGE_STATUS);
+    await ctx.manager.addFiles([fakeFile('big.png', 2 * MB), fakeFile('ok.png', MB)]);
+    same(ctx.state.notices, [['FILE_TOO_BIG 1 MB big.png', 'warning']]);
+    same(
+        ctx.manager.images.map((image) => image.name),
+        ['ok.png']
+    );
+
+    // 頁面不限制（0）：用糾正自己的 5 MB 上限
+    ctx = makeInterrupt({ imageLimit: 0 });
+    ctx.manager.syncFromStatus(IMAGE_STATUS);
+    await ctx.manager.addFiles([fakeFile('six.png', 6 * MB), fakeFile('five.png', 5 * MB)]);
+    same(ctx.state.notices, [['FILE_TOO_BIG 5 MB six.png', 'warning']]);
+    same(
+        ctx.manager.images.map((image) => image.name),
+        ['five.png']
+    );
+
+    // 頁面設得比 5 MB 還大：也不能突破糾正自己的上限
+    ctx = makeInterrupt({ imageLimit: 20 * MB });
+    ctx.manager.syncFromStatus(IMAGE_STATUS);
+    await ctx.manager.addFiles([fakeFile('six.png', 6 * MB)]);
+    same(ctx.state.notices, [['FILE_TOO_BIG 5 MB six.png', 'warning']]);
+    assert.equal(ctx.manager.images.length, 0);
+});
+
+test('糾正附圖：最多 5 張，多出的提示並略過', async () => {
+    const { manager, state } = makeInterrupt();
+    manager.syncFromStatus(IMAGE_STATUS);
+
+    await manager.addFiles(Array.from({ length: 6 }, (_, i) => fakeFile(`${i}.png`, 100)));
+
+    assert.equal(manager.images.length, 5);
+    same(state.notices, [['IMG_LIMIT 5', 'warning']]);
+
+    // 已經滿了，再加一張結果相同
+    await manager.addFiles([fakeFile('x.png', 100)]);
+    assert.equal(manager.images.length, 5);
+    assert.equal(state.notices.length, 2);
+});
+
+test('糾正附圖：總量超過 8 MB 時提示並略過後面的圖片', async () => {
+    const { manager, state } = makeInterrupt();
+    manager.syncFromStatus(IMAGE_STATUS);
+
+    await manager.addFiles([
+        fakeFile('a.png', 4 * MB),
+        fakeFile('b.png', 4 * MB),
+        fakeFile('c.png', MB),
+    ]);
+
+    same(
+        manager.images.map((image) => image.name),
+        ['a.png', 'b.png']
+    );
+    same(state.notices, [['IMG_TOTAL 8 MB', 'warning']]);
+});
+
+test('糾正附圖：發送時帶上圖片，回執到了才清空', async () => {
+    const { manager, state } = makeInterrupt();
+    manager.syncFromStatus(IMAGE_STATUS);
+    await manager.addFiles([fakeFile('a.png', 1000)]);
+
+    manager.submit();
+
+    same(state.sent, [
+        {
+            type: 'submit_interrupt',
+            text: '先別改資料庫',
+            images: [{ name: 'a.png', size: 1000, type: 'image/png', data: 'B64:a.png' }],
+        },
+    ]);
+    // 回執前保留：伺服器拒絕時還能原樣重發
+    assert.equal(manager.images.length, 1);
+
+    manager.handleMessage({
+        type: 'interrupt_posted',
+        item: { id: 'a', text: '先別改資料庫', status: 'pending', image_count: 1 },
+        interrupts: [{ id: 'a', text: '先別改資料庫', status: 'pending', image_count: 1 }],
+    });
+
+    assert.equal(manager.images.length, 0);
+    same(state.imagesRendered.images, []);
+});
+
+test('糾正附圖：沒有圖片時訊息不帶 images 欄位', () => {
+    const { manager, state } = makeInterrupt();
+    manager.syncFromStatus(IMAGE_STATUS);
+
+    manager.submit();
+
+    same(state.sent, [{ type: 'submit_interrupt', text: '先別改資料庫' }]);
+});
+
+test('糾正附圖：只有圖片沒有文字也能發送', async () => {
+    const { manager, state } = makeInterrupt({ text: '' });
+    manager.syncFromStatus(IMAGE_STATUS);
+    await manager.addFiles([fakeFile('a.png', 1000)]);
+
+    manager.submit();
+
+    assert.equal(state.sent.length, 1);
+    assert.equal(state.sent[0].text, '');
+    assert.equal(state.sent[0].images.length, 1);
+    same(state.notices, []);
+});
+
+test('糾正附圖：文字和圖片都沒有時提示，不發送', () => {
+    const { manager, state } = makeInterrupt({ text: '' });
+    manager.syncFromStatus(IMAGE_STATUS);
+
+    manager.submit();
+
+    same(state.sent, []);
+    same(state.notices, [['EMPTY', 'warning']]);
+});
+
+test('糾正附圖：被伺服器拒絕時保留文字與圖片，並提示對應原因', async () => {
+    for (const [reason, notice] of [
+        ['bad_image', 'BAD_IMAGE'],
+        ['too_many_images', 'TOO_MANY_IMAGES'],
+        ['image_too_large', 'IMAGE_TOO_LARGE'],
+    ]) {
+        const { manager, state } = makeInterrupt();
+        manager.syncFromStatus(IMAGE_STATUS);
+        await manager.addFiles([fakeFile('a.png', 1000)]);
+        manager.submit();
+
+        manager.handleMessage({ type: 'interrupt_rejected', reason });
+
+        same(state.notices, [[notice, 'warning']], reason);
+        assert.equal(manager.images.length, 1, reason);
+        assert.equal(state.text, '先別改資料庫', reason);
+    }
+});
+
+test('糾正附圖：離開工作階段時，沒發送的圖片連同文字一起清掉並提示', async () => {
+    const { manager, state } = makeInterrupt({ text: '' });
+    manager.syncFromStatus(IMAGE_STATUS);
+    await manager.addFiles([fakeFile('a.png', 1000)]);
+
+    manager.syncFromStatus({ ...IMAGE_STATUS, status: 'waiting' });
+
+    assert.equal(manager.images.length, 0);
+    same(state.imagesRendered.images, []);
+    same(state.notices, [['DRAFT_DISCARDED', 'info']]);
+});
+
+test('糾正附圖：新會話重置時同樣清掉沒發送的圖片', async () => {
+    const { manager, state } = makeInterrupt({ text: '' });
+    manager.syncFromStatus(IMAGE_STATUS);
+    await manager.addFiles([fakeFile('a.png', 1000)]);
+
+    manager.reset();
+
+    assert.equal(manager.images.length, 0);
+    same(state.notices, [['DRAFT_DISCARDED', 'info']]);
+});
+
+test('糾正附圖：讀取圖片期間已離開工作階段時，圖片被丟棄', async () => {
+    let finish;
+    const { manager } = makeInterrupt({
+        readFile: () =>
+            new Promise((resolve) => {
+                finish = resolve;
+            }),
+    });
+    manager.syncFromStatus(IMAGE_STATUS);
+
+    const adding = manager.addFiles([fakeFile('a.png', 1000)]);
+    manager.syncFromStatus({ ...IMAGE_STATUS, status: 'waiting' });
+    finish('B64');
+    await adding;
+
+    assert.equal(manager.images.length, 0);
+    // 圖片被丟棄，占著的額度也要還回去
+    assert.equal(manager.readingCount, 0);
+    assert.equal(manager.readingBytes, 0);
+});
+
+test('糾正附圖：讀取失敗時提示，不添加', async () => {
+    const { manager, state } = makeInterrupt({
+        readFile: () => Promise.reject(new Error('boom')),
+    });
+    manager.syncFromStatus(IMAGE_STATUS);
+
+    await manager.addFiles([fakeFile('a.png', 1000)]);
+
+    same(state.notices, [['PROCESS_FAILED', 'error']]);
+    assert.equal(manager.images.length, 0);
+});
+
+test('糾正附圖：讀取尚未完成時再次添加，總量合併計算', async () => {
+    const finish = [];
+    const { manager, state } = makeInterrupt({
+        readFile: (file) =>
+            new Promise((resolve) => {
+                finish.push(() => resolve(`B64:${file.name}`));
+            }),
+    });
+    manager.syncFromStatus(IMAGE_STATUS);
+
+    // 第一批還在讀取時，第二批加上去會超過 8 MB：不合併計算的話兩批都會放行，
+    // 合起來可能超過 WebSocket 單幀上限而讓連線被關閉
+    const first = manager.addFiles([fakeFile('a.png', 5 * MB)]);
+    const second = manager.addFiles([fakeFile('b.png', 4 * MB)]);
+    finish.forEach((done) => done());
+    await Promise.all([first, second]);
+
+    same(
+        manager.images.map((image) => image.name),
+        ['a.png']
+    );
+    same(state.notices, [['IMG_TOTAL 8 MB', 'warning']]);
+    assert.equal(finish.length, 1, '被擋下的圖片不該去讀取');
+});
+
+test('糾正附圖：讀取尚未完成時再次添加，張數合併計算', async () => {
+    const finish = [];
+    const { manager, state } = makeInterrupt({
+        readFile: (file) =>
+            new Promise((resolve) => {
+                finish.push(() => resolve(`B64:${file.name}`));
+            }),
+    });
+    manager.syncFromStatus(IMAGE_STATUS);
+
+    const files = (names) => names.map((name) => fakeFile(name, 100));
+    const first = manager.addFiles(files(['a.png', 'b.png', 'c.png']));
+    const second = manager.addFiles(files(['d.png', 'e.png', 'f.png']));
+    finish.forEach((done) => done());
+    await Promise.all([first, second]);
+
+    // 一共 5 個位置：第二批只能再收兩張
+    same(
+        manager.images.map((image) => image.name),
+        ['a.png', 'b.png', 'c.png', 'd.png', 'e.png']
+    );
+    same(state.notices, [['IMG_LIMIT 5', 'warning']]);
+});
+
+test('糾正附圖：讀取失敗後額度被還回，可以重新添加', async () => {
+    let fail = true;
+    const { manager, state } = makeInterrupt({
+        readFile: (file) => (fail ? Promise.reject(new Error('boom')) : Promise.resolve(`B64:${file.name}`)),
+    });
+    manager.syncFromStatus(IMAGE_STATUS);
+
+    // 兩張 4 MB 剛好占滿 8 MB 總量，然後讀取失敗
+    await manager.addFiles([fakeFile('a.png', 4 * MB), fakeFile('b.png', 4 * MB)]);
+    assert.equal(manager.images.length, 0);
+    assert.equal(manager.readingCount, 0);
+    assert.equal(manager.readingBytes, 0);
+
+    fail = false;
+    await manager.addFiles([fakeFile('c.png', 4 * MB), fakeFile('d.png', 4 * MB)]);
+
+    assert.equal(manager.images.length, 2);
+    // 只有第一次失敗的提示，第二次沒有被「總量超過上限」擋下
+    same(state.notices, [['PROCESS_FAILED', 'error']]);
+});
+
+test('糾正附圖：伺服器降級為不支援時，已添加的圖片被清掉並提示', async () => {
+    const { manager, state } = makeInterrupt();
+    manager.syncFromStatus(IMAGE_STATUS);
+    await manager.addFiles([fakeFile('a.png', 1000)]);
+
+    manager.syncFromStatus(WORKING_STATUS);
+
+    assert.equal(manager.images.length, 0);
+    same(state.imagesRendered.images, []);
+    assert.equal(state.imagesEnabled, false);
+    same(state.notices, [['IMG_UNSUPPORTED', 'warning']]);
+});
+
+test('糾正附圖：列表項標出圖片張數，只發圖片的糾正顯示說明文字', () => {
+    const { manager, state } = makeInterrupt();
+
+    manager.syncFromStatus({
+        ...IMAGE_STATUS,
+        interrupts: [
+            { id: 'a', text: '有字有圖', status: 'consumed', image_count: 2 },
+            { id: 'b', text: '', status: 'pending', image_count: 1 },
+            { id: 'c', text: '純文字', status: 'consumed' },
+        ],
+    });
+
+    const [withBoth, imageOnly, plain] = state.rendered.items;
+    assert.equal(withBoth.text, '有字有圖');
+    assert.equal(withBoth.imageLabel, 'IMG_COUNT 2');
+    assert.equal(imageOnly.text, 'IMG_ONLY');
+    assert.equal(imageOnly.imageLabel, 'IMG_COUNT 1');
+    assert.equal(plain.text, '純文字');
+    assert.equal(plain.imageLabel, '');
+});
+
+test('糾正附圖：送達狀態更新與輪詢不會重畫縮圖（避免縮圖閃爍）', async () => {
+    const { manager, state } = makeInterrupt();
+    manager.syncFromStatus(IMAGE_STATUS);
+    await manager.addFiles([fakeFile('a.png', 1000)]);
+    const renders = state.imageRenders;
+
+    manager.syncFromStatus({
+        ...IMAGE_STATUS,
+        interrupts: [{ id: 'a', text: 'x', status: 'pending' }],
+    });
+    manager.handleMessage({ type: 'interrupt_update', interrupts: [] });
+
+    assert.equal(state.imageRenders, renders);
+});
+
 // 糾正面板視圖依賴的頁面元素：缺任何一個，功能就不啟用
 const INTERRUPT_VIEW_IDS = [
     'interruptPanel',
@@ -1091,6 +1521,328 @@ test('糾正 DOM：缺少任何一個元素都回傳 null（舊模板不啟用�
     for (const missing of INTERRUPT_VIEW_IDS) {
         const ids = INTERRUPT_VIEW_IDS.filter((id) => id !== missing);
         assert.equal(createInterruptView(new FakeDocument(ids)), null, missing);
+    }
+});
+
+// 附圖相關的頁面元素：舊模板沒有，缺了只是不提供附圖，糾正本身不受影響
+const INTERRUPT_IMAGE_IDS = ['interruptImageBtn', 'interruptImageInput', 'interruptImages'];
+
+function makeImageView() {
+    const { createInterruptView } = load('interrupt-manager.js');
+    const doc = new FakeDocument([...INTERRUPT_VIEW_IDS, ...INTERRUPT_IMAGE_IDS]);
+    return { doc, view: createInterruptView(doc) };
+}
+
+test('糾正 DOM：縮圖用 data URL 顯示，檔名只進屬性，不會被當成 HTML', () => {
+    const { doc, view } = makeImageView();
+    const evilName = '<img src=x onerror=alert(1)>.png';
+    const removed = [];
+
+    view.renderImages(
+        [{ name: evilName, size: 3, type: 'image/png', data: 'QUJD' }],
+        (index) => removed.push(index)
+    );
+
+    const [cell] = doc.byId.interruptImages.children;
+    const [thumb, removeBtn] = cell.children;
+    assert.equal(thumb.src, 'data:image/png;base64,QUJD');
+    assert.equal(thumb.title, evilName);
+    assert.equal(thumb.alt, evilName);
+    assert.equal(removeBtn.textContent, 'IMG_REMOVE');
+    removeBtn.click();
+    same(removed, [0]);
+});
+
+test('糾正 DOM：重新渲染縮圖會清掉舊的，移除按鈕回報的是當前位置', () => {
+    const { doc, view } = makeImageView();
+    const removed = [];
+    const images = [
+        { name: 'a.png', size: 1, type: 'image/png', data: 'QQ==' },
+        { name: 'b.png', size: 1, type: 'image/png', data: 'Qg==' },
+    ];
+
+    view.renderImages(images, () => {});
+    view.renderImages(images, (index) => removed.push(index));
+
+    const cells = doc.byId.interruptImages.children;
+    assert.equal(cells.length, 2);
+    cells[1].children[1].click();
+    same(removed, [1]);
+});
+
+test('糾正 DOM：附圖入口隨伺服器能力開關，關閉時一併清掉縮圖', () => {
+    const { doc, view } = makeImageView();
+
+    view.setImagesEnabled(true);
+    assert.equal(doc.byId.interruptImageBtn.style.display, '');
+    view.renderImages([{ name: 'a.png', size: 1, type: 'image/png', data: 'QQ==' }], () => {});
+    assert.equal(doc.byId.interruptImages.children.length, 1);
+
+    view.setImagesEnabled(false);
+    assert.equal(doc.byId.interruptImageBtn.style.display, 'none');
+    assert.equal(doc.byId.interruptImages.children.length, 0);
+});
+
+test('糾正 DOM：點「添加圖片」打開檔案選擇，選好後交給回呼並清掉選擇', () => {
+    const { doc, view } = makeImageView();
+    const input = doc.byId.interruptImageInput;
+    const received = [];
+    let opened = 0;
+    input.addEventListener('click', () => {
+        opened++;
+    });
+    view.bindImages((files) => received.push(files));
+
+    doc.byId.interruptImageBtn.click();
+    assert.equal(opened, 1);
+
+    const file = fakeFile('a.png', 10);
+    input.files = [file];
+    input.value = 'C:\\fakepath\\a.png';
+    input.dispatch('change');
+
+    assert.equal(received.length, 1);
+    assert.equal(received[0][0], file);
+    // 清掉選擇：之後再選同一張圖片，change 才會再次觸發
+    assert.equal(input.value, '');
+
+    // 取消選擇（沒有檔案）不回呼
+    input.files = [];
+    input.dispatch('change');
+    assert.equal(received.length, 1);
+});
+
+test('糾正 DOM：在糾正輸入框貼上圖片由這裡接管，貼純文字則不攔截', () => {
+    const { doc, view } = makeImageView();
+    const received = [];
+    view.bindImages((files) => received.push(...files));
+    const file = fakeFile('p.png', 10);
+
+    const textPaste = doc.byId.interruptInput.dispatch('paste', {
+        clipboardData: { items: [{ kind: 'string', type: 'text/plain', getAsFile: () => null }] },
+    });
+    assert.equal(textPaste.defaultPrevented, false);
+    assert.equal(textPaste.propagationStopped, false);
+    assert.equal(received.length, 0);
+
+    const imagePaste = doc.byId.interruptInput.dispatch('paste', {
+        clipboardData: {
+            items: [
+                { kind: 'string', type: 'text/plain', getAsFile: () => null },
+                { kind: 'file', type: 'image/png', getAsFile: () => file },
+                {
+                    kind: 'file',
+                    type: 'application/pdf',
+                    getAsFile: () => fakeFile('x.pdf', 1, 'application/pdf'),
+                },
+            ],
+        },
+    });
+    assert.equal(imagePaste.defaultPrevented, true);
+    // 頁面全域的貼上處理會把圖片加進回饋區：不讓事件冒泡過去
+    assert.equal(imagePaste.propagationStopped, true);
+    assert.equal(received.length, 1);
+    assert.equal(received[0], file);
+});
+
+test('糾正 DOM：列表項有圖片時多一個張數標記，純文字糾正沒有', () => {
+    const { doc, view } = makeImageView();
+
+    view.renderItems(
+        [
+            { id: 'a', text: 'x', status: 'consumed', label: 'L', imageLabel: '含 2 張圖片' },
+            { id: 'b', text: 'y', status: 'consumed', label: 'L', imageLabel: '' },
+        ],
+        () => {}
+    );
+
+    const [withImages, plain] = doc.byId.interruptList.children;
+    assert.equal(withImages.children.length, 3); // 文字 + 張數 + 狀態
+    assert.equal(withImages.children[1].className, 'interrupt-item-images');
+    assert.equal(withImages.children[1].textContent, '含 2 張圖片');
+    assert.equal(plain.children.length, 2);
+});
+
+test('糾正 DOM：模板沒有附圖元素時，視圖照常可用，附圖方法是空操作', () => {
+    const { createInterruptView } = load('interrupt-manager.js');
+    const doc = new FakeDocument(INTERRUPT_VIEW_IDS);
+    const view = createInterruptView(doc);
+
+    assert.doesNotThrow(() => {
+        view.setImagesEnabled(true);
+        view.renderImages([{ name: 'a.png', size: 1, type: 'image/png', data: 'QQ==' }], () => {});
+        view.bindImages(() => {});
+    });
+    assert.equal(doc.byId.interruptInput.listeners.paste, undefined);
+});
+
+// ---------------------------------------------------------------- 糾正附圖（app.js 接線）
+
+/**
+ * 載入真正的 interrupt-manager.js 與 app.js，用 Object.create 繞過建構函式，只跑
+ * initializeInterruptManager：驗證圖片大小限制的來源，以及選圖 / 貼上 / 發送的接線
+ */
+function makeInterruptApp({ imageHandler, settings = {}, withImageUi = true } = {}) {
+    const doc = new FakeDocument(
+        withImageUi ? [...INTERRUPT_VIEW_IDS, ...INTERRUPT_IMAGE_IDS] : INTERRUPT_VIEW_IDS
+    );
+    const timers = new FakeTimers();
+    const sandbox = {
+        console: { log() {}, warn() {}, error() {} },
+        document: doc,
+        setInterval: timers.setInterval,
+        clearInterval: timers.clearInterval,
+        setTimeout: timers.setTimeout,
+        clearTimeout: timers.clearTimeout,
+    };
+    sandbox.window = sandbox;
+    vm.createContext(sandbox);
+    for (const file of ['interrupt-manager.js', '../app.js']) {
+        const filename = path.join(MODULES, file);
+        vm.runInContext(fs.readFileSync(filename, 'utf8'), sandbox, { filename });
+    }
+    const shown = [];
+    sandbox.MCPFeedback.Utils = {
+        safeQuerySelector: (selector) => doc.getElementById(selector.replace(/^#/, '')),
+        showMessage: (text, type) => shown.push([text, type]),
+    };
+
+    const sent = [];
+    const app = Object.create(sandbox.MCPFeedback.FeedbackApp.prototype);
+    app.webSocketManager = {
+        send: (message) => {
+            sent.push(message);
+            return true;
+        },
+        requestSessionStatus() {},
+    };
+    app.settingsManager = { get: (key) => settings[key] };
+    app.imageHandler = imageHandler;
+    app.initializeInterruptManager();
+    // 測試沙箱裡沒有 FileReader：換成假的讀取
+    app.interruptManager.readFile = (file) => Promise.resolve(`B64:${file.name}`);
+
+    return { app, doc, sent, shown };
+}
+
+// 讓已排隊的 Promise 回呼先跑完
+const flushPromises = () => new Promise((resolve) => setImmediate(resolve));
+
+test('糾正附圖（app.js 接線）：選圖後發送，訊息帶圖片，回執後清空輸入框與圖片', async () => {
+    const { app, doc, sent } = makeInterruptApp();
+    app.interruptManager.syncFromStatus(IMAGE_STATUS);
+    doc.byId.interruptInput.value = '看這張截圖';
+
+    doc.byId.interruptImageInput.files = [fakeFile('a.png', 1000)];
+    doc.byId.interruptImageInput.dispatch('change');
+    await flushPromises();
+    assert.equal(doc.byId.interruptImages.children.length, 1);
+
+    doc.byId.interruptSendBtn.click();
+
+    same(sent, [
+        {
+            type: 'submit_interrupt',
+            text: '看這張截圖',
+            images: [{ name: 'a.png', size: 1000, type: 'image/png', data: 'B64:a.png' }],
+        },
+    ]);
+
+    app.interruptManager.handleMessage({
+        type: 'interrupt_posted',
+        item: { id: 'a', text: '看這張截圖', status: 'pending', image_count: 1 },
+        interrupts: [{ id: 'a', text: '看這張截圖', status: 'pending', image_count: 1 }],
+    });
+
+    assert.equal(doc.byId.interruptInput.value, '');
+    assert.equal(doc.byId.interruptImages.children.length, 0);
+});
+
+test('糾正附圖（app.js 接線）：圖片大小限制取自圖片處理器，沒有處理器時取設定值', async () => {
+    const tryAdd = async (options, size) => {
+        const ctx = makeInterruptApp(options);
+        ctx.app.interruptManager.syncFromStatus(IMAGE_STATUS);
+        await ctx.app.interruptManager.addFiles([fakeFile('x.png', size)]);
+        return ctx;
+    };
+
+    // 圖片處理器的限制優先（回饋提交時用的就是它）
+    let ctx = await tryAdd({ imageHandler: { imageSizeLimit: MB }, settings: { imageSizeLimit: 0 } }, 2 * MB);
+    assert.equal(ctx.app.interruptManager.images.length, 0);
+    assert.equal(ctx.shown.length, 1);
+
+    // 沒有圖片處理器：用設定值
+    ctx = await tryAdd({ settings: { imageSizeLimit: MB } }, 2 * MB);
+    assert.equal(ctx.app.interruptManager.images.length, 0);
+    assert.equal(ctx.shown.length, 1);
+
+    // 沒有限制（0）或值不是數字：只受糾正自己的 5 MB 上限約束
+    ctx = await tryAdd({ settings: { imageSizeLimit: 0 } }, 2 * MB);
+    assert.equal(ctx.app.interruptManager.images.length, 1);
+    ctx = await tryAdd({ settings: { imageSizeLimit: 'abc' } }, 2 * MB);
+    assert.equal(ctx.app.interruptManager.images.length, 1);
+    ctx = await tryAdd({}, 6 * MB);
+    assert.equal(ctx.app.interruptManager.images.length, 0);
+});
+
+test('糾正附圖（app.js 接線）：在糾正輸入框貼上圖片會加到糾正，不冒泡到回饋區', async () => {
+    const { app, doc } = makeInterruptApp();
+    app.interruptManager.syncFromStatus(IMAGE_STATUS);
+
+    const event = doc.byId.interruptInput.dispatch('paste', {
+        clipboardData: {
+            items: [{ kind: 'file', type: 'image/png', getAsFile: () => fakeFile('p.png', 500) }],
+        },
+    });
+    await flushPromises();
+
+    assert.equal(event.propagationStopped, true);
+    assert.equal(app.interruptManager.images.length, 1);
+});
+
+test('糾正附圖（app.js 接線）：模板沒有附圖元素時，糾正仍可正常發送文字', () => {
+    const { app, doc, sent } = makeInterruptApp({ withImageUi: false });
+    app.interruptManager.syncFromStatus(IMAGE_STATUS);
+    doc.byId.interruptInput.value = '只有文字';
+
+    doc.byId.interruptSendBtn.click();
+
+    same(sent, [{ type: 'submit_interrupt', text: '只有文字' }]);
+});
+
+// ---------------------------------------------------------------- 糾正附圖（翻譯）
+
+test('糾正附圖：三種語言都有附圖相關的翻譯，佔位符與程式傳入的一致', () => {
+    const locales = path.resolve(__dirname, '../../src/mcp_feedback_enhanced/web/locales');
+    // 翻譯 key -> 程式會傳入的佔位符
+    const expected = {
+        'interrupt.addImage': [],
+        'interrupt.imageRemove': [],
+        'interrupt.imageCount': ['{count}'],
+        'interrupt.imageOnly': [],
+        'interrupt.imageTypeUnsupported': ['{filename}'],
+        'interrupt.imageLimit': ['{max}'],
+        'interrupt.imageTotalTooLarge': ['{limit}'],
+        'interrupt.imageUnsupported': [],
+        'interrupt.badImage': [],
+        'interrupt.tooManyImages': [],
+        'interrupt.imageTooLarge': [],
+        // 沿用回饋圖片上傳已有的翻譯
+        'fileUpload.fileSizeExceeded': ['{filename}', '{limit}'],
+        'fileUpload.processingFailed': [],
+    };
+
+    for (const name of ['zh-TW', 'zh-CN', 'en']) {
+        const file = path.join(locales, name, 'translation.json');
+        const translation = JSON.parse(fs.readFileSync(file, 'utf8'));
+        for (const [key, placeholders] of Object.entries(expected)) {
+            const [section, field] = key.split('.');
+            const text = translation[section][field];
+            assert.equal(typeof text, 'string', `${name}: ${key} 缺少翻譯`);
+            assert.ok(text.length > 0, `${name}: ${key} 是空的`);
+            const found = (text.match(/\{\w+\}/g) || []).sort();
+            assert.deepEqual(found, [...placeholders].sort(), `${name}: ${key} 的佔位符`);
+        }
     }
 });
 

@@ -1206,8 +1206,12 @@ async def _deliver_fallback_interrupts(
     if not items:
         return
     session.adopt_fallback_interrupts(items)
+    # 插话的图片在 post_interrupt 时已按自己的上限校验过；这里不再套用回馈的图片大小
+    # 设置（0 表示不限），否则页面设置比图片小时，图片会被静默丢掉
     await session.submit_feedback(
-        interrupt_inbox.format_fallback_feedback(items), [], {}
+        interrupt_inbox.format_fallback_feedback(items),
+        interrupt_inbox.load_images(project_directory, items),
+        {"image_size_limit": 0},
     )
     _log_call_event(
         manager,
@@ -1235,6 +1239,10 @@ def _append_fallback_interrupts(
     text = result.get("interactive_feedback") or ""
     fallback = interrupt_inbox.format_fallback_feedback(items)
     result["interactive_feedback"] = f"{text}\n\n{fallback}" if text else fallback
+    # 插话的图片排在回馈自己的图片之后；format_fallback_feedback 的说明就是这么写的
+    images = interrupt_inbox.load_images(project_directory, items)
+    if images:
+        result["images"] = [*(result.get("images") or []), *images]
     _log_call_event(
         manager,
         session,

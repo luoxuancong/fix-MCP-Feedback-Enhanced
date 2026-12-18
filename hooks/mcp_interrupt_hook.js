@@ -26,7 +26,9 @@
  *   同时抢同一条时只有一个人处理它，不会重复送达。不能只靠 rename 互斥：Windows 上
  *   两个进程可以同时拿到同一个文件的句柄并各自改名成功（详见 interrupt_inbox.py）；
  * - 项目路径规范化算法与 interrupt_inbox.py 的 normalize_project_path 必须保持一致
- *   （测试里会拿两边对拍，改动时一起改）。
+ *   （测试里会拿两边对拍，改动时一起改）；
+ * - 插话可以带图片：钩子只能往对话里注入文字，所以送达的文字里附上图片文件的绝对路径，
+ *   请 AI 用读取文件的工具查看；只发图片、没写文字的插话同样送达。
  *
  * 排查：设置环境变量 MCP_INTERRUPT_HOOK_DEBUG=1 后，每次运行会往系统临时目录的
  * mcp_interrupt_hook.log 追加一行（只记录时间、模式、工具名与送达条数，不记录内容）。
@@ -43,6 +45,8 @@ const crypto = require('crypto');
 const INBOX_ENV = 'MCP_FEEDBACK_INTERRUPT_INBOX';
 const TTL_MS = 15 * 60 * 1000;
 const ID_RE = /^(\d{13})-[0-9a-f]{8}$/;
+// 单条插话最多附带的图片数
+const MAX_IMAGES = 5;
 
 // 整个脚本的兜底超时：Cursor 默认会在超时后放行，这里自己先放行，避免拖慢工具调用
 const HARD_TIMEOUT_MS = 2500;
@@ -130,6 +134,28 @@ function readJson(file) {
     }
 }
 
+/**
+ * 取出一条插话的图片文件的绝对路径
+ *
+ * 记录是磁盘上的文件，内容不可全信：文件名必须形如 <本条 id>.img<序号>.<扩展名>，
+ * 且文件还在。id 已通过 ID_RE（只含数字、短横线和十六进制字符），可以直接拼进正则。
+ * 与 interrupt_inbox.py 的 _image_files 一致。
+ */
+function imagePaths(dir, id, raw) {
+    if (!Array.isArray(raw)) {
+        return [];
+    }
+    const nameRe = new RegExp('^' + id + '\\.img\\d{1,2}\\.(png|jpg|gif|webp)$');
+    const paths = [];
+    for (const entry of raw) {
+        const name = entry && typeof entry.file === 'string' ? entry.file : '';
+        if (nameRe.test(name) && fs.existsSync(path.join(dir, name))) {
+            paths.push(path.join(dir, name));
+        }
+    }
+    return paths.slice(0, MAX_IMAGES);
+}
+
 /** 取走某个项目收件箱里所有待送达的插话；过期的只标记不送达 */
 function claimFromDir(dir, now) {
     let names;
@@ -159,8 +185,12 @@ function claimFromDir(dir, now) {
             continue;
         }
         const data = readJson(dst);
-        if (data && typeof data.text === 'string' && data.text.trim()) {
-            claimed.push({ id: id, text: data.text });
+        if (data && typeof data.text === 'string') {
+            const images = imagePaths(dir, id, data.images);
+            // 只发图片、没写文字的插话也要送达
+            if (data.text.trim() || images.length) {
+                claimed.push({ id: id, text: data.text, images: images });
+            }
         }
     }
     return claimed;
@@ -180,11 +210,25 @@ function claimForRoots(roots, now) {
     return items;
 }
 
+/** 一条插话交给 AI 的文字；带图片时附上图片文件的绝对路径，请 AI 用读取文件的工具查看 */
+function formatItemText(item) {
+    const images = item.images || [];
+    if (!images.length) {
+        return item.text;
+    }
+    const text = String(item.text || '').trim() || '（用户没有写文字，只发来图片）';
+    return (
+        text +
+        '\n（附带 ' + images.length + ' 张图片，请用读取文件的工具（如 Read）逐张查看）：\n' +
+        images.join('\n')
+    );
+}
+
 /** 生成交给 AI 的文字；mode 为 pre（拦截）或 post（追加上下文） */
 function formatMessage(items, mode) {
     const body = items
         .map(function (item, index) {
-            return (items.length > 1 ? (index + 1) + '. ' : '') + item.text;
+            return (items.length > 1 ? (index + 1) + '. ' : '') + formatItemText(item);
         })
         .join('\n');
     const head = '【用户实时插话】用户刚刚通过 MCP 反馈页面发来新的指令（以下为用户原话）：';

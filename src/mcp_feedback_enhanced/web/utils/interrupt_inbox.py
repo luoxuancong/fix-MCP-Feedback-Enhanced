@@ -24,6 +24,11 @@ AI 干活期间（回馈已经提交、AI 还没有再次调用本工具），�
     <id>.revoked.json    用户撤销
     <id>.expired.json    超过有效期仍没送达
     <id>.lock            处理权标记（见下）
+    <id>.img<N>.<ext>    插话附带的图片（N 从 1 起，ext 为 png/jpg/gif/webp）
+
+图片文件不带状态后缀，也不以 .json 结尾，所以状态扫描看不到它们；记录里的
+``images`` 只存文件名，读取时必须再校验一遍文件名属于这条插话。图片按 id 里的时间
+戳算年龄统一清理（见 _expire_stale），撤销时立即删除。
 
 互斥靠「抢处理权」：处理一条插话（取走、补发、撤销）之前，先用 O_EXCL 创建
 ``<id>.lock``，只有一个调用者能创建成功；赢家再把 ``<id>.json`` 改名成目标状态。
@@ -40,6 +45,7 @@ AI 干活期间（回馈已经提交、AI 还没有再次调用本工具），�
 「用户指令」转交 AI，不会被当成命令执行。
 """
 
+import base64
 import hashlib
 import json
 import os
@@ -63,6 +69,13 @@ INTERRUPT_TTL_SECONDS = 15 * 60
 INTERRUPT_MAX_CHARS = 4000
 INTERRUPT_MAX_PENDING = 5
 
+# 单条插话附带图片的张数、单张与总量上限（字节）。总量必须远小于 WebSocket 单帧
+# 上限（uvicorn 默认 16MB，base64 还会膨胀三分之一）：帧超限时整条连接会被关闭，
+# 连回馈都提交不了。页面里有同一组常量（interrupt-manager.js），改动要同步。
+INTERRUPT_MAX_IMAGES = 5
+INTERRUPT_MAX_IMAGE_BYTES = 5 * 1024 * 1024
+INTERRUPT_MAX_TOTAL_IMAGE_BYTES = 8 * 1024 * 1024
+
 # 已处理（取走、补发、撤销、过期）的记录保留多久：页面刷新后要靠它们显示送达状态
 FINISHED_KEEP_SECONDS = 60 * 60
 
@@ -83,13 +96,19 @@ _FINISHED_STATUSES = (
 )
 
 _ID_RE = re.compile(r"^(\d{13})-[0-9a-f]{8}$")
+# 图片文件名：<插话 id>.img<序号>.<扩展名>；第 1 组是它所属插话的 id
+_IMAGE_NAME_RE = re.compile(r"^(\d{13}-[0-9a-f]{8})\.img\d{1,2}\.(?:png|jpg|gif|webp)$")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 # Cursor hook 的 workspace_roots 在 Windows 上形如 /D:/01_code/proj
 _URL_STYLE_DRIVE_RE = re.compile(r"^/[A-Za-z]:(?=/|$)")
 
 
 class InterruptRejected(ValueError):
-    """插话被拒绝；reason 是原因码：empty / too_long / too_many"""
+    """插话被拒绝；reason 是原因码
+
+    empty / too_long / too_many：文字与排队条数；
+    bad_image / too_many_images / image_too_large：附带的图片不合格。
+    """
 
     def __init__(self, reason: str):
         super().__init__(reason)
@@ -198,6 +217,119 @@ def _read_json(path: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
+def _detect_image_ext(data: bytes) -> str | None:
+    """按文件头识别图片类型，返回扩展名；不信任页面传来的文件名和 MIME"""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
+def _decode_images(images: object) -> list[tuple[bytes, str]]:
+    """校验并解码页面传来的图片，返回 [(原始字节, 扩展名)]
+
+    外部输入：类型、大小、内容都不可信。任何一张不合格整条插话都拒绝，
+    不做「挑能用的收下」，免得用户以为 AI 看到了、其实没有。
+    """
+    if not images:
+        return []
+    if not isinstance(images, list):
+        raise InterruptRejected("bad_image")
+    if len(images) > INTERRUPT_MAX_IMAGES:
+        raise InterruptRejected("too_many_images")
+
+    decoded: list[tuple[bytes, str]] = []
+    total = 0
+    for image in images:
+        data = image.get("data") if isinstance(image, dict) else None
+        if not isinstance(data, str) or not data:
+            raise InterruptRejected("bad_image")
+        # 容忍 data URL 前缀（data:image/png;base64,xxxx）
+        if data.startswith("data:"):
+            data = data.partition(",")[2]
+        # 先按长度粗筛，免得为一份明显超限的数据白白解码
+        if len(data) > INTERRUPT_MAX_IMAGE_BYTES * 4 // 3 + 4:
+            raise InterruptRejected("image_too_large")
+        try:
+            raw = base64.b64decode(data, validate=True)
+        except ValueError:
+            raise InterruptRejected("bad_image") from None
+        if not raw:
+            raise InterruptRejected("bad_image")
+        total += len(raw)
+        if (
+            len(raw) > INTERRUPT_MAX_IMAGE_BYTES
+            or total > INTERRUPT_MAX_TOTAL_IMAGE_BYTES
+        ):
+            raise InterruptRejected("image_too_large")
+        ext = _detect_image_ext(raw)
+        if ext is None:
+            raise InterruptRejected("bad_image")
+        decoded.append((raw, ext))
+    return decoded
+
+
+def _remove_images(directory: Path, item_id: str) -> None:
+    """删除一条插话的全部图片文件；已经不在、被占用都忽略"""
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return
+    for name in names:
+        match = _IMAGE_NAME_RE.match(name)
+        if match and match.group(1) == item_id:
+            try:
+                (directory / name).unlink()
+            except OSError:
+                pass
+
+
+def _write_images(
+    directory: Path, item_id: str, decoded: list[tuple[bytes, str]]
+) -> list[dict[str, Any]]:
+    """把图片写成 <id>.img<序号>.<扩展名>，返回要记进插话记录的信息
+
+    任何一张写失败就把已经写好的删掉再抛出，不留下没有记录的孤儿文件。
+    文件只有本用户可读写（POSIX；Windows 上继承用户目录的权限）。
+    """
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    saved: list[dict[str, Any]] = []
+    try:
+        for index, (raw, ext) in enumerate(decoded, 1):
+            name = f"{item_id}.img{index}.{ext}"
+            fd = os.open(str(directory / name), flags, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+            saved.append({"file": name, "size": len(raw)})
+    except Exception:
+        _remove_images(directory, item_id)
+        raise
+    return saved
+
+
+def _image_files(item_id: str, raw: object) -> list[str]:
+    """从插话记录里取出它的图片文件名
+
+    记录是磁盘上的文件，内容不可全信：文件名必须形如 <本条 id>.img<序号>.<扩展名>，
+    其余一律丢弃，不能让记录指向收件箱以外的任何文件。
+    """
+    if not isinstance(raw, list):
+        return []
+    files: list[str] = []
+    for entry in raw:
+        name = entry.get("file") if isinstance(entry, dict) else None
+        if isinstance(name, str):
+            match = _IMAGE_NAME_RE.match(name)
+            if match and match.group(1) == item_id:
+                files.append(name)
+    return files[:INTERRUPT_MAX_IMAGES]
+
+
 def _expire_stale(directory: Path) -> None:
     """把过期未送达的标成 expired，并删除早已处理完的旧记录"""
     now = time.time()
@@ -223,22 +355,46 @@ def _expire_stale(directory: Path) -> None:
                         path.unlink()
                     except OSError:
                         pass
+    # 图片按 id 里的时间戳算年龄，与终态记录同龄清理；不看记录还在不在，写入中途
+    # 失败、进程被杀留下的孤儿图片也就一并清掉了。待送达的插话最久只活
+    # INTERRUPT_TTL_SECONDS，远短于这里的保留期，不会误删还没送达的图片
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return
+    for name in names:
+        match = _IMAGE_NAME_RE.match(name)
+        if match and _is_expired(
+            match.group(1), now, FINISHED_KEEP_SECONDS + INTERRUPT_TTL_SECONDS
+        ):
+            try:
+                (directory / name).unlink()
+            except OSError:
+                pass
 
 
 def post_interrupt(
-    project_directory: str, text: str, session_id: str = ""
+    project_directory: str,
+    text: str,
+    session_id: str = "",
+    images: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """把一条插话放进收件箱
 
+    Args:
+        images: 附带的图片，每项含 base64 的 data（与回馈的图片同格式）。
+            文字与图片至少要有一样；只发图片也行
+
     Returns:
-        新插话的信息：id、text、created_at（Unix 秒）
+        新插话的信息：id、text、created_at（Unix 秒）、image_count
 
     Raises:
-        InterruptRejected: 内容为空、过长，或待送达的插话已经太多
+        InterruptRejected: 内容为空、过长，待送达的插话已经太多，或图片不合格
     """
     # 文字来自页面的 JSON，类型不可信：不是字符串一律按空处理
     text = text.strip() if isinstance(text, str) else ""
-    if not text:
+    decoded = _decode_images(images)
+    if not text and not decoded:
         raise InterruptRejected("empty")
     if len(text) > INTERRUPT_MAX_CHARS:
         raise InterruptRejected("too_long")
@@ -250,10 +406,13 @@ def post_interrupt(
         raise InterruptRejected("too_many")
 
     item_id = _new_id()
+    # 图片先于记录落盘：记录一出现 hook 就可能取走它，那时图片必须已经就位
+    image_files = _write_images(directory, item_id, decoded)
     payload = {
         "version": 1,
         "id": item_id,
         "text": text,
+        "images": image_files,
         "created_at": time.time(),
         "session_id": session_id,
         "source": "mcp-feedback-page",
@@ -262,12 +421,24 @@ def post_interrupt(
     # 文件只有本用户可读写（POSIX；Windows 上继承用户目录的权限）
     final = _item_path(directory, item_id, STATUS_PENDING)
     tmp = directory / f"{item_id}.tmp"
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False)
-    os.replace(tmp, final)
-    debug_log(f"插话已放入收件箱: {item_id}（{len(text)} 字）")
-    return {"id": item_id, "text": text, "created_at": payload["created_at"]}
+    try:
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+        os.replace(tmp, final)
+    except Exception:
+        # 记录没写成，已落盘的图片没有人会再引用它
+        _remove_images(directory, item_id)
+        raise
+    debug_log(
+        f"插话已放入收件箱: {item_id}（{len(text)} 字，{len(image_files)} 张图片）"
+    )
+    return {
+        "id": item_id,
+        "text": text,
+        "created_at": payload["created_at"],
+        "image_count": len(image_files),
+    }
 
 
 def get_statuses(project_directory: str, ids: list[str]) -> dict[str, str]:
@@ -300,6 +471,8 @@ def revoke(project_directory: str, item_id: str) -> str:
         return STATUS_MISSING
     directory = project_inbox_dir(project_directory)
     if _transition(directory, item_id, STATUS_REVOKED):
+        # 撤销就是不想让 AI 看到，图片没有必要再留
+        _remove_images(directory, item_id)
         return STATUS_REVOKED
     # 没抢到：已经被 hook 取走、补发、过期或根本不存在，如实告诉页面。
     # 对方刚抢到、还没来得及改名的瞬间这里会读到 pending，页面继续轮询就能看到最终状态
@@ -314,7 +487,8 @@ def claim_pending(project_directory: str) -> list[dict[str, Any]]:
     过期的只标记 expired，不补发。
 
     Returns:
-        按时间先后排列的插话：id、text、created_at
+        按时间先后排列的插话：id、text、created_at、images（图片文件名，
+        用 load_images 读出内容）
     """
     directory = project_inbox_dir(project_directory)
     if not directory.is_dir():
@@ -331,14 +505,43 @@ def claim_pending(project_directory: str) -> list[dict[str, Any]]:
             continue
         data = _read_json(_item_path(directory, item_id, status))
         if data and isinstance(data.get("text"), str):
-            claimed.append(
-                {
-                    "id": item_id,
-                    "text": data["text"],
-                    "created_at": data.get("created_at", 0),
-                }
-            )
+            # 只留文件还在的图片：补发文字里写的张数要与实际附上的一致
+            images = [
+                name
+                for name in _image_files(item_id, data.get("images"))
+                if (directory / name).is_file()
+            ]
+            # 与 hook 一致：没写文字、图片也都不在了，就没有东西可补发
+            if data["text"].strip() or images:
+                claimed.append(
+                    {
+                        "id": item_id,
+                        "text": data["text"],
+                        "created_at": data.get("created_at", 0),
+                        "images": images,
+                    }
+                )
     return claimed
+
+
+def load_images(
+    project_directory: str, items: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """读出补发的插话所带的图片，格式同回馈的图片：name / data（bytes）/ size
+
+    按插话先后、图片序号排列。文件已被清理或读不出来的跳过，不影响文字补发。
+    """
+    directory = project_inbox_dir(project_directory)
+    loaded: list[dict[str, Any]] = []
+    for item in items:
+        # 文件名在 claim_pending 里已按「属于这条插话」校验过
+        for name in item.get("images") or []:
+            try:
+                data = (directory / name).read_bytes()
+            except OSError:
+                continue
+            loaded.append({"name": name, "data": data, "size": len(data)})
+    return loaded
 
 
 def is_hook_installed(project_directory: str) -> bool:
@@ -355,6 +558,17 @@ def is_hook_installed(project_directory: str) -> bool:
     return False
 
 
+def _fallback_item_text(item: dict[str, Any]) -> str:
+    """一条补发插话的文字；带图片时说明图片在哪（补发是随回馈直接附上，不给路径）"""
+    text = str(item.get("text") or "").strip()
+    count = len(item.get("images") or [])
+    if not count:
+        return text
+    if text:
+        return f"{text}\n（附带 {count} 张图片，已附在本次回馈的图片末尾）"
+    return f"（用户没有写文字，只发来 {count} 张图片，已附在本次回馈的图片末尾）"
+
+
 def format_fallback_feedback(items: list[dict[str, Any]]) -> str:
     """把补发的插话拼成交给 AI 的回馈文字
 
@@ -366,9 +580,11 @@ def format_fallback_feedback(items: list[dict[str, Any]]) -> str:
         "以下为用户原话）】"
     ]
     if len(items) == 1:
-        lines.append(items[0]["text"])
+        lines.append(_fallback_item_text(items[0]))
     else:
-        lines.extend(f"{i}. {item['text']}" for i, item in enumerate(items, 1))
+        lines.extend(
+            f"{i}. {_fallback_item_text(item)}" for i, item in enumerate(items, 1)
+        )
     lines.append(
         "注意：这不是对你本次 interactive_feedback 摘要的回复。请先按上述纠正调整做法；"
         "处理完之后如果仍需要用户确认，请再次调用 interactive_feedback。"

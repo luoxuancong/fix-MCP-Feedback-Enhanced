@@ -709,9 +709,16 @@
             },
             requestStatus: function() {
                 self.webSocketManager.requestSessionStatus();
+            },
+            getImageLimit: function() {
+                // 與回饋提交時用的「圖片大小限制」同一個來源（位元組，0 表示不另外限制）
+                const limit = self.imageHandler ?
+                    self.imageHandler.imageSizeLimit : self.settingsManager.get('imageSizeLimit');
+                return Number(limit) || 0;
             }
         });
         view.bind(function() { self.interruptManager.submit(); });
+        view.bindImages(function(files) { self.interruptManager.addFiles(files); });
     };
 
     /**
