@@ -239,7 +239,11 @@
 
             switch (self.feedbackState) {
                 case Utils.CONSTANTS.FEEDBACK_WAITING:
-                    setLabel(button, 'buttons.submit', '提交回饋');
+                    if (self.submitFailed) {
+                        setLabel(button, 'feedback.retry', '傳送失敗，重試');
+                    } else {
+                        setLabel(button, 'buttons.submit', '提交回饋');
+                    }
                     button.className = 'btn btn-primary';
                     button.disabled = false;
                     break;
@@ -255,7 +259,11 @@
                     button.disabled = true;
                     break;
                 case Utils.CONSTANTS.FEEDBACK_SUBMITTED:
-                    setLabel(button, 'buttons.submitted', '已提交');
+                    if (self.feedbackDelivered) {
+                        setLabel(button, 'feedback.pickedUp', '已領取');
+                    } else {
+                        setLabel(button, 'feedback.awaitingPickup', '等待領取');
+                    }
                     button.className = 'btn btn-success';
                     button.disabled = true;
                     break;
@@ -518,24 +526,8 @@
             feedbackInput.disabled = !canInput;
         }
 
-        // 重新啟用提交按鈕
-        const submitButtons = [
-            Utils.safeQuerySelector('#submitBtn')
-        ].filter(function(btn) { return btn !== null; });
-
-        submitButtons.forEach(function(button) {
-            button.disabled = false;
-            const defaultText = window.i18nManager ? window.i18nManager.t('buttons.submit') : '提交回饋';
-            button.textContent = button.getAttribute('data-original-text') || defaultText;
-        });
-
-        // 待送出狀態的按鈕、輸入框由 updateUIState 按狀態管理，
-        // 上面不能把它們重新啟用成「提交回饋」
-        if (this.feedbackState === Utils.CONSTANTS.FEEDBACK_PENDING_SEND) {
-            this.updateUIState();
-        }
-
-        console.log('✅ 回饋表單重置完成');
+        // 重置表单不能提前解锁正在提交的按钮。
+        this.updateSubmitButton();
     };
 
     /**

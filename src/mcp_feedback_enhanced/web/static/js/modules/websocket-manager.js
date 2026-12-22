@@ -28,6 +28,7 @@
         this.heartbeatFrequency = options.heartbeatFrequency || Utils.CONSTANTS.DEFAULT_HEARTBEAT_FREQUENCY;
 
         // 事件回調
+        this.getSessionId = options.getSessionId || (() => null);
         this.onOpen = options.onOpen || null;
         this.onMessage = options.onMessage || null;
         this.onClose = options.onClose || null;
@@ -98,19 +99,25 @@
     WebSocketManager.prototype.setupWebSocketEvents = function() {
         const self = this;
 
-        this.websocket.onopen = function() {
+        // 新连接建立后，旧连接迟到的 close 和消息不能改动本次会话。
+        const socket = this.websocket;
+        socket.onopen = function() {
+            if (socket !== self.websocket) return;
             self.handleOpen();
         };
 
-        this.websocket.onmessage = function(event) {
+        socket.onmessage = function(event) {
+            if (socket !== self.websocket) return;
             self.handleMessage(event);
         };
 
-        this.websocket.onclose = function(event) {
+        socket.onclose = function(event) {
+            if (socket !== self.websocket) return;
             self.handleClose(event);
         };
 
-        this.websocket.onerror = function(error) {
+        socket.onerror = function(error) {
+            if (socket !== self.websocket) return;
             self.handleError(error);
         };
     };
@@ -259,12 +266,15 @@
             case 'connection_established':
                 console.log('WebSocket 連接確認');
                 this.connectionReady = true;
-                this.handleConnectionReady();
+
                 // 處理訊息代碼
                 if (data.messageCode && window.i18nManager) {
                     const message = window.i18nManager.t(data.messageCode);
                     Utils.showMessage(message, Utils.CONSTANTS.MESSAGE_SUCCESS);
                 }
+                break;
+            case 'status_update':
+                this.handleConnectionReady(data.status_info);
                 break;
             case 'heartbeat_response':
                 // 記錄 pong 時間到監控器
@@ -295,17 +305,13 @@
     /**
      * 處理連接就緒
      */
-    WebSocketManager.prototype.handleConnectionReady = function() {
-        // 如果有待提交的內容，現在可以提交了
-        if (this.pendingSubmission) {
-            console.log('🔄 連接就緒，提交待處理的內容');
-            const self = this;
-            setTimeout(function() {
-                if (self.pendingSubmission) {
-                    self.send(self.pendingSubmission);
-                    self.pendingSubmission = null;
-                }
-            }, 100);
+    WebSocketManager.prototype.handleConnectionReady = function(status) {
+        const queued = this.pendingSubmission;
+        if (!queued || !status) return;
+        this.pendingSubmission = null;
+        if (queued.session_id && queued.session_id === status.session_id &&
+            status.status === 'waiting' && !status.pending_send) {
+            this.send(queued);
         }
     };
 
@@ -384,7 +390,7 @@
      * 設置待處理的提交
      */
     WebSocketManager.prototype.setPendingSubmission = function(data) {
-        this.pendingSubmission = data;
+        this.pendingSubmission = data && { ...data, session_id: data.session_id || this.getSessionId() };
     };
 
     /**
@@ -527,6 +533,7 @@
                 if (self.isConnected) {
                     self.send({
                         type: 'user_timeout',
+                        session_id: self.getSessionId(),
                         timestamp: Date.now()
                     });
                 }

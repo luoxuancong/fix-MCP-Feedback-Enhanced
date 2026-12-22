@@ -6,7 +6,10 @@
 設置 Web UI 的主要路由和處理邏輯。
 """
 
+import base64
 import json
+import os
+import tempfile
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -19,7 +22,8 @@ from ... import __version__
 from ...debug import web_debug_log as debug_log
 from ...i18n import get_forced_language
 from ..constants import get_message_code as get_msg_code
-from ..utils.interrupt_inbox import InterruptRejected
+from ..models.feedback_session import MAX_IMAGE_SIZE
+from ..utils.interrupt_inbox import InterruptRejected, project_key
 
 
 if TYPE_CHECKING:
@@ -123,6 +127,28 @@ _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 # 使用統一的訊息代碼系統
 # 從 ..constants 導入的 get_msg_code 函數會處理所有訊息代碼
 # 舊的 key 會自動映射到新的常量
+
+
+def _history_path(key: str) -> Path:
+    return Path.home() / ".config" / "mcp-feedback-enhanced" / "history" / f"{key}.json"
+
+
+def _write_history(path: Path, data: dict) -> None:
+    """每个项目独立文件，在同目录完成写入再替换，中断时保留上一份完整记录。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent, mode="w", encoding="utf-8", delete=False
+        ) as stream:
+            temp_path = Path(stream.name)
+            json.dump(data, stream, ensure_ascii=False, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_path, path)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
 
 
 def setup_routes(manager: "WebUIManager"):
@@ -248,6 +274,7 @@ def setup_routes(manager: "WebUIManager"):
                     "project_directory": current_session.project_directory,
                     "summary": current_session.summary,
                     "feedback_completed": current_session.feedback_completed.is_set(),
+                    "feedback_delivered": current_session.feedback_delivered,
                 },
             }
         )
@@ -274,6 +301,7 @@ def setup_routes(manager: "WebUIManager"):
                 "project_directory": current_session.project_directory,
                 "summary": current_session.summary,
                 "feedback_completed": current_session.feedback_completed.is_set(),
+                "feedback_delivered": current_session.feedback_delivered,
                 "images_count": len(current_session.images),
             }
         )
@@ -285,8 +313,13 @@ def setup_routes(manager: "WebUIManager"):
         try:
             sessions_data = []
 
-            # 獲取所有會話的實時狀態
-            for session_id, session in manager.sessions.items():
+            current = manager.get_current_session()
+            if not current:
+                return JSONResponse(content={"sessions": []})
+            key = project_key(current.project_directory)
+            for session in list(manager.sessions.values()):
+                if project_key(session.project_directory) != key:
+                    continue
                 session_info = {
                     "session_id": session.session_id,
                     "project_directory": session.project_directory,
@@ -297,7 +330,8 @@ def setup_routes(manager: "WebUIManager"):
                     "last_activity": int(session.last_activity * 1000),
                     "feedback_completed": session.feedback_completed.is_set(),
                     "has_websocket": session.websocket is not None,
-                    "is_current": session == manager.current_session,
+                    "is_current": session is current,
+                    "feedback_delivered": session.feedback_delivered,
                     "user_messages": session.user_messages,  # 包含用戶消息記錄
                 }
                 sessions_data.append(session_info)
@@ -306,7 +340,13 @@ def setup_routes(manager: "WebUIManager"):
             sessions_data.sort(key=lambda x: x["created_at"], reverse=True)
 
             debug_log(f"返回 {len(sessions_data)} 個會話的實時狀態")
-            return JSONResponse(content={"sessions": sessions_data})
+            return JSONResponse(
+                content={
+                    "sessions": sessions_data,
+                    "project_key": key,
+                    "session_id": current.session_id,
+                }
+            )
 
         except Exception as e:
             debug_log(f"獲取所有會話狀態失敗: {e}")
@@ -335,6 +375,14 @@ def setup_routes(manager: "WebUIManager"):
                     },
                 )
 
+            if (
+                data.get("session_id", current_session.session_id)
+                != current_session.session_id
+            ):
+                return JSONResponse(
+                    status_code=409, content={"error": "Session changed"}
+                )
+
             # 添加用戶消息到會話
             current_session.add_user_message(data)
 
@@ -358,7 +406,7 @@ def setup_routes(manager: "WebUIManager"):
 
     @manager.app.websocket("/ws")
     async def websocket_endpoint(websocket: WebSocket, lang: str = "zh-TW"):
-        """WebSocket 端點 - 重構後移除 session_id 依賴"""
+        """WebSocket 可跨轮次复用，写操作需绑定页面看到的会话。"""
         # 先驗證 Origin，避免惡意網頁從使用者瀏覽器劫持此連線（CSWSH）
         origin = websocket.headers.get("origin", "")
         if not is_allowed_origin(
@@ -431,6 +479,10 @@ def setup_routes(manager: "WebUIManager"):
                 # 重新獲取當前會話，以防會話已切換
                 current_session = manager.get_current_session()
                 if current_session and current_session.websocket == websocket:
+                    # 断线后服务端可能已经换轮。只能用页面明确绑定的 ID，不能代填当前会话。
+                    message.setdefault(
+                        "session_id", websocket.query_params.get("session_id")
+                    )
                     await handle_websocket_message(manager, current_session, message)
                 else:
                     debug_log("會話已切換或 WebSocket 連接不匹配，忽略消息")
@@ -554,33 +606,37 @@ def setup_routes(manager: "WebUIManager"):
         """從檔案載入會話歷史"""
 
         try:
-            # 使用統一的設定檔案路徑
-            config_dir = Path.home() / ".config" / "mcp-feedback-enhanced"
-            history_file = config_dir / "session_history.json"
-
-            if history_file.exists():
-                with open(history_file, encoding="utf-8") as f:
-                    history_data = json.load(f)
-
-                debug_log(f"會話歷史已從檔案載入: {history_file}")
-
-                # 確保資料格式相容性
-                if isinstance(history_data, dict):
-                    # 新格式：包含版本資訊和其他元資料
-                    sessions = history_data.get("sessions", [])
-                    last_cleanup = history_data.get("lastCleanup", 0)
-                else:
-                    # 舊格式：直接是會話陣列（向後相容）
-                    sessions = history_data if isinstance(history_data, list) else []
-                    last_cleanup = 0
-
-                # 回傳會話歷史資料
-                return JSONResponse(
-                    content={"sessions": sessions, "lastCleanup": last_cleanup}
-                )
-
-            debug_log("會話歷史檔案不存在，返回空歷史")
-            return JSONResponse(content={"sessions": [], "lastCleanup": 0})
+            current = manager.get_current_session()
+            if not current:
+                return JSONResponse(content={"sessions": [], "lastCleanup": 0})
+            key = project_key(current.project_directory)
+            path = _history_path(key)
+            # 仅首次读取旧文件中可确认归属的记录。清空后的空文件也有效，不能重新导入。
+            legacy = not path.exists()
+            if legacy:
+                path = path.parent.parent / "session_history.json"
+            data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+            sessions = data.get("sessions", []) if isinstance(data, dict) else data
+            if not isinstance(sessions, list):
+                raise ValueError("Invalid session history")
+            if legacy:
+                sessions = [
+                    item
+                    for item in sessions
+                    if isinstance(item, dict)
+                    and item.get("project_directory")
+                    and project_key(item["project_directory"]) == key
+                ]
+            return JSONResponse(
+                content={
+                    "sessions": sessions,
+                    "lastCleanup": data.get("lastCleanup", 0)
+                    if isinstance(data, dict)
+                    else 0,
+                    "project_key": key,
+                    "session_id": current.session_id,
+                }
+            )
 
         except Exception as e:
             debug_log(f"載入會話歷史失敗: {e}")
@@ -600,27 +656,40 @@ def setup_routes(manager: "WebUIManager"):
         try:
             data = await request.json()
 
-            # 使用統一的設定檔案路徑
-            config_dir = Path.home() / ".config" / "mcp-feedback-enhanced"
-            config_dir.mkdir(parents=True, exist_ok=True)
-            history_file = config_dir / "session_history.json"
-
-            # 建立新格式的資料結構
-            history_data = {
-                "version": "1.0",
-                "sessions": data.get("sessions", []),
-                "lastCleanup": data.get("lastCleanup", 0),
-                "savedAt": int(time.time() * 1000),  # 當前時間戳
-            }
-
-            # 保存會話歷史到檔案
-            with open(history_file, "w", encoding="utf-8") as f:
-                json.dump(history_data, f, ensure_ascii=False, indent=2)
-
-            debug_log(f"會話歷史已保存到: {history_file}")
-            session_count = len(history_data["sessions"])
-            debug_log(f"保存了 {session_count} 個會話記錄")
-
+            current = manager.get_current_session()
+            if (
+                not current
+                or data.get("session_id", current.session_id) != current.session_id
+            ):
+                return JSONResponse(
+                    status_code=409, content={"error": "Session changed"}
+                )
+            key = project_key(current.project_directory)
+            sessions = data.get("sessions")
+            if not isinstance(sessions, list) or not all(
+                isinstance(row, dict) for row in sessions
+            ):
+                return JSONResponse(
+                    status_code=400, content={"error": "Invalid history"}
+                )
+            if any(
+                row.get("project_directory")
+                and project_key(row["project_directory"]) != key
+                for row in sessions
+            ):
+                return JSONResponse(
+                    status_code=409, content={"error": "Project changed"}
+                )
+            _write_history(
+                _history_path(key),
+                {
+                    "version": "1.0",
+                    "sessions": sessions,
+                    "lastCleanup": data.get("lastCleanup", 0),
+                    "savedAt": int(time.time() * 1000),
+                },
+            )
+            session_count = len(sessions)
             return JSONResponse(
                 content={
                     "status": "success",
@@ -728,20 +797,110 @@ def setup_routes(manager: "WebUIManager"):
             )
 
 
+def _feedback_images(images: list, settings: dict) -> list[dict]:
+    """整条提交一次校验完，防止一部分图片被跳过后页面仍收到成功。"""
+    limit = settings.get("image_size_limit", MAX_IMAGE_SIZE)
+    if not isinstance(images, list) or not isinstance(limit, int) or limit < 0:
+        raise ValueError("Invalid image settings")
+    result = []
+    for image in images:
+        if not isinstance(image, dict) or not isinstance(image.get("name"), str):
+            raise ValueError("Invalid image")
+        raw = image.get("data")
+        if not isinstance(raw, str):
+            raise ValueError("Invalid image data")
+        # 不信任客户端报的大小。复用解码后的 bytes，后续处理不再解码。
+        content = base64.b64decode(raw, validate=True)
+        if not content or (limit and len(content) > limit):
+            raise ValueError("Invalid image size")
+        result.append({**image, "data": content, "size": len(content)})
+    return result
+
+
+def _feedback_history(data: dict, feedback: str, images: list[dict]) -> dict | None:
+    """旧页面自行记录。新版只提交记录级别，服务端按隐私设置生成一次快照。"""
+    level = data.get("recording")
+    if level not in ("full", "basic"):
+        return None
+    record = {
+        "timestamp": time.time(),
+        "type": "feedback",
+        "submission_method": "auto"
+        if data.get("submission_method") == "auto"
+        else "manual",
+    }
+    if level == "basic":
+        record.update(
+            content_length=len(feedback),
+            image_count=len(images),
+            has_content=bool(feedback.strip()),
+        )
+    else:
+        record.update(
+            content=feedback,
+            images=[
+                {
+                    "name": img["name"],
+                    "size": img["size"],
+                    "type": img.get("type", "unknown"),
+                }
+                for img in images
+            ],
+        )
+    return record
+
+
 async def handle_websocket_message(manager: "WebUIManager", session, data: dict):
     """處理 WebSocket 消息"""
     message_type = data.get("type")
+
+    if message_type in (
+        "submit_feedback",
+        "retract_feedback",
+        "flush_feedback",
+        "user_timeout",
+    ):
+        if "session_id" in data and (
+            data["session_id"] != session.session_id
+            or manager.get_current_session() is not session
+        ):
+            await session._send_json(
+                {
+                    "type": "notification",
+                    "code": "feedback.sessionChanged",
+                    "session_id": session.session_id,
+                    "severity": "warning",
+                }
+            )
+            return
 
     if message_type == "submit_feedback":
         # 提交回饋
         # 外部输入：JSON null 按空回复处理。会话层以「feedback_result 非 None」表示
         # 「已提交」，has_pending_feedback、重复提交判断、wait_for_feedback 都依赖它
         feedback = data.get("feedback") or ""
-        images = data.get("images", [])
-        settings = data.get("settings", {})
+        settings = data.get("settings") or {}
+        try:
+            if not isinstance(settings, dict) or not isinstance(feedback, str):
+                raise ValueError("Invalid submission")
+            images = _feedback_images(data.get("images", []), settings)
+        except ValueError:
+            await session._send_json(
+                {
+                    "type": "notification",
+                    "code": "feedback.invalidImages",
+                    "session_id": session.session_id,
+                    "severity": "error",
+                }
+            )
+            return
         # 撤回窗口（秒）由页面按用户设置传来；旧版页面不传，等同 0（立即送達）
         await session.submit_feedback(
-            feedback, images, settings, retract_window=data.get("retract_window", 0)
+            feedback,
+            images,
+            settings,
+            retract_window=data.get("retract_window", 0),
+            history_record=_feedback_history(data, feedback, images),
         )
 
     elif message_type == "retract_feedback":

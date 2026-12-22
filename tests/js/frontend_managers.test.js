@@ -2375,7 +2375,7 @@ function makeSubmitApp({ sendOk = true, interruptSupported = true } = {}) {
     app.recordUserMessage = () => {};
     app.renderCallInterruptedBanner = () => {};
     app.updateSummaryStatus = () => {};
-    return { app, ui, calls, constants };
+    return { app, ui, calls, constants, sandbox };
 }
 
 test('提交回饋：發送成功後文字與圖片都先留著，不清空圖片', () => {
@@ -2452,4 +2452,193 @@ test('回饋送達：伺服器不支援糾正時維持原行為，不進入糾�
     app.handleFeedbackReceived({});
 
     assert.equal(calls.delivered, 0);
+});
+
+function makeGuardedSubmit(options = {}) {
+    const env = makeSubmitApp(options);
+    const { app, sandbox, calls } = env;
+    const text = { value: 'A draft', focus() {} };
+    const cache = new Map();
+    sandbox.sessionStorage = {
+        getItem: key => cache.get(key) || null,
+        setItem: (key, value) => cache.set(key, value),
+        removeItem: key => cache.delete(key),
+    };
+    sandbox.MCPFeedback.Utils.safeQuerySelector = selector => selector === '#combinedFeedbackText' ? text : null;
+    app.currentSessionId = 'A';
+    app.currentProject = 'project';
+    app.interruptManager.syncFromStatus = () => {};
+    app.interruptManager.reset = () => {};
+    app.webSocketManager.isReady = () => true;
+    app.imageHandler.getImages = () => [];
+    app.imageHandler.restoreImages = images => { calls.restored = images; };
+    app.webSocketManager.requestSessionStatus = () => {};
+    app.recordUserMessage = message => { calls.recorded = (calls.recorded || []).concat(message); };
+    app.refreshSessionList = () => {};
+    app.refreshPageContent = () => {};
+    app.checkAndStartAutoSubmit = () => {};
+    sandbox.setTimeout = fn => fn();
+    sandbox.document = { title: '' };
+    return { ...env, text, cache };
+}
+
+test('交付保护：连接打开先等会话核对，同轮次只补发一次', () => {
+    const { app, calls } = makeGuardedSubmit();
+    app.webSocketManager.isReady = () => false;
+    app.submitFeedback();
+    app.handleWebSocketOpen();
+    assert.equal(calls.sent.length, 0);
+    app.webSocketManager.isReady = () => true;
+    const status = { session_id: 'A', status: 'waiting', project_directory: 'project' };
+    app._originalHandleStatusUpdate(status);
+    app._originalHandleStatusUpdate(status);
+    assert.equal(calls.sent.length, 1);
+    assert.equal(calls.sent[0].session_id, 'A');
+});
+
+test('交付保护：重连时已换会话，不把上一轮草稿自动交给新问题', () => {
+    const { app, calls, text } = makeGuardedSubmit();
+    app.webSocketManager.isReady = () => false;
+    app.submitFeedback();
+    app.handleWebSocketOpen();
+    app.webSocketManager.isReady = () => true;
+    app._originalHandleStatusUpdate({ session_id: 'B', status: 'waiting', project_directory: 'project' });
+    assert.equal(calls.sent.length, 0);
+    assert.equal(app.pendingSubmission, null);
+    assert.equal(text.value, 'A draft');
+    app.submitFeedback();
+    assert.equal(calls.sent[0].session_id, 'B');
+});
+
+test('交付保护：发送失败与重试前不记历史，确认只记一次', () => {
+    const { app, calls } = makeGuardedSubmit({ sendOk: false });
+    app.submitFeedback();
+    assert.equal(calls.recorded, undefined);
+    app.webSocketManager.send = () => true;
+    app.submitFeedback();
+    assert.equal(calls.recorded, undefined);
+    app.handleFeedbackReceived({ session_id: 'A' });
+    app.handleFeedbackReceived({ session_id: 'A' });
+    assert.equal(calls.recorded.length, 1);
+});
+
+test('交付保护：同一页刷新恢复图文，切换会话不读取别的会话缓存', () => {
+    const { app, text, calls, cache } = makeGuardedSubmit();
+    const images = [{ name: 'snapshot.png', data: 'YQ==', type: 'image/png', size: 1 }];
+    app.imageHandler.getImages = () => images;
+    app.saveDraft();
+    text.value = '';
+    app.imageHandler.getImages = () => [];
+    app.currentSessionId = 'B';
+    app.restoreSavedDraft();
+    assert.equal(text.value, '');
+    app.currentSessionId = 'A';
+    app.restoreSavedDraft();
+    assert.equal(text.value, 'A draft');
+    same(calls.restored, images);
+    app.handleFeedbackReceived({ session_id: 'A' });
+    assert.equal(cache.size, 0);
+});
+
+test('交付保护：已领取状态不被迟到的提交确认覆盖，服务器记录时前端不重复写入', () => {
+    const { app, calls, sandbox } = makeGuardedSubmit();
+    const button = { setAttribute(key, value) { this[key] = value; } };
+    const originalSelector = sandbox.MCPFeedback.Utils.safeQuerySelector;
+    sandbox.MCPFeedback.Utils.safeQuerySelector = sel => sel === '#submitBtn' ? button : originalSelector(sel);
+    vm.runInContext(fs.readFileSync(path.join(MODULES, 'ui-manager.js'), 'utf8'), sandbox);
+    const ui = Object.create(sandbox.MCPFeedback.UIManager.prototype);
+    ui.updateStatusIndicator = () => {};
+    ui.feedbackState = WAITING;
+    app.uiManager = ui;
+    app.sessionManager = { dataManager: {
+        isUserMessageRecordingEnabled: () => true,
+        getUserMessagePrivacyLevel: () => 'basic',
+        loadFromServer() {},
+    } };
+    app.serverCapabilities = { feedback_history: true };
+    app.submitFeedback();
+    assert.equal(calls.sent[0].recording, 'basic');
+    assert.equal(button.disabled, true);
+    assert.equal(button['data-i18n'], 'buttons.processing');
+    const status = { session_id: 'A', status: 'feedback_submitted' };
+    app._originalHandleStatusUpdate({ ...status, feedback_delivered: false });
+    assert.equal(button['data-i18n'], 'feedback.awaitingPickup');
+    app._originalHandleStatusUpdate({ ...status, feedback_delivered: true });
+    app.handleFeedbackReceived({ session_id: 'A', feedback_delivered: false });
+    assert.equal(button['data-i18n'], 'feedback.pickedUp');
+    assert.equal(calls.recorded, undefined);
+});
+
+test('交付保护：图片校验失败保留草稿，允许再次提交', () => {
+    const { app, calls, text, ui } = makeGuardedSubmit();
+    app.submitFeedback();
+    app.handleWebSocketMessage({ type: 'notification', code: 'feedback.invalidImages', session_id: 'A' });
+    assert.equal(text.value, 'A draft');
+    assert.equal(ui.state, WAITING);
+    assert.equal(app.uiManager.submitFailed, true);
+    assert.equal(calls.recorded, undefined);
+    app.submitFeedback();
+    assert.equal(calls.sent.length, 2);
+    assert.equal(app.uiManager.submitFailed, false);
+});
+
+test('交付保护：页面刷新后撤回可从服务端还原原图', () => {
+    const { manager, calls } = makePending();
+    const images = [{ type: 'image/png', name: 'screen.png', data: 'eA==', size: 1 }];
+    manager.enter({ window: 5, remaining: 2 });
+    manager.onRetracted({ feedback: '图文', images });
+    same(calls.restored, [{ feedback: '图文', images }]);
+    assert.equal(calls.recorded.length, 0);
+});
+
+test('交付保护：离线提交后修改草稿取消补发，禁用存储也能手动提交', () => {
+    const { app, calls, sandbox, text } = makeGuardedSubmit();
+    sandbox.clearTimeout = () => {};
+    Object.defineProperty(sandbox, 'sessionStorage', { get() { throw new Error('disabled'); } });
+    app.webSocketManager.isReady = () => false;
+    app.submitFeedback();
+    text.value = 'draft changed';
+    app.onDraftInput();
+    app.handleWebSocketOpen();
+    app.webSocketManager.isReady = () => true;
+    app._originalHandleStatusUpdate({ session_id: 'A', status: 'waiting' });
+    assert.equal(calls.sent.length, 0);
+    app.submitFeedback();
+    assert.equal(calls.sent[0].feedback, 'draft changed');
+});
+
+test('交付保护：历史加载期间切换项目，不混写旧数据', async () => {
+    const { sandbox } = makeGuardedSubmit();
+    for (const name of ['utils/status-utils.js', 'session/session-data-manager.js']) {
+        vm.runInContext(fs.readFileSync(path.join(MODULES, name), 'utf8'), sandbox);
+    }
+    const data = Object.create(sandbox.MCPFeedback.Session.DataManager.prototype);
+    data.loadSequence = 0;
+    data.historyProject = 'p1';
+    data.sessionHistory = [{ session_id: 'A' }];
+    data.sessionStats = {};
+    data.saveQueue = Promise.resolve();
+    const writes = [];
+    let archiveProject = 'p1';
+    sandbox.fetch = async (url, options) => {
+        if (options) {
+            writes.push(JSON.parse(options.body));
+            return { ok: true };
+        }
+        const live = url.includes('all-sessions');
+        return { ok: true, json: async () => ({
+            project_key: live ? 'p2' : archiveProject,
+            session_id: 'B',
+            sessions: live ? [{ session_id: 'B', is_current: true, status: 'waiting' }] : [],
+        }) };
+    };
+    await data.loadFromServer();
+    await data.saveQueue;
+    assert.equal(writes.length, 0);
+    archiveProject = 'p2';
+    await data.loadFromServer();
+    await data.saveQueue;
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].session_id, 'B');
+    assert.deepEqual(writes[0].sessions.map(item => item.session_id), ['B']);
 });

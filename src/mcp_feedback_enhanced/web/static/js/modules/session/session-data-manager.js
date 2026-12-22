@@ -42,6 +42,8 @@
         // 會話數據
         this.currentSession = null;
         this.sessionHistory = [];
+        this.historyProject = null;
+        this.historySessionId = null;
         this.lastStatusUpdate = null;
 
         // 統計數據
@@ -58,6 +60,9 @@
         this.onHistoryChange = options.onHistoryChange || null;
         this.onStatsChange = options.onStatsChange || null;
         this.onDataChanged = options.onDataChanged || null;
+
+        this.loadSequence = 0;
+        this.saveQueue = Promise.resolve();
 
         // 初始化：載入歷史記錄並清理過期資料
         // 注意：loadFromServer 是異步的，會在載入完成後自動觸發更新
@@ -162,6 +167,16 @@
     SessionDataManager.prototype.updateStatusInfo = function(statusInfo) {
         console.log('📊 更新狀態資訊:', statusInfo);
 
+        const previous = this.currentSession;
+        if (previous && previous.project_directory && statusInfo.project_directory &&
+            previous.project_directory !== statusInfo.project_directory) {
+            // 项目切换时立即隔离内存中的历史，阻止旧请求返回后再写入。
+            this.loadSequence++;
+            this.sessionHistory = [];
+            this.currentSession = null;
+            this.historySessionId = null;
+            if (this.onHistoryChange) this.onHistoryChange([]);
+        }
         this.lastStatusUpdate = statusInfo;
 
         if (statusInfo.session_id || statusInfo.created_at) {
@@ -354,7 +369,7 @@
             headers: {
                 'Content-Type': 'application/json'
             },
-            body: JSON.stringify(userMessage)
+            body: JSON.stringify({ ...userMessage, session_id: this.currentSession.session_id })
         })
         .then(function(response) {
             if (response.ok) {
@@ -601,6 +616,7 @@
         const self = this;
         const lang = window.i18nManager ? window.i18nManager.getCurrentLanguage() : 'zh-TW';
 
+        const sequence = ++this.loadSequence;
         function fetchSessions(url) {
             return fetch(url + '?lang=' + lang)
                 .then(function(response) {
@@ -613,7 +629,7 @@
                     if (!data || !Array.isArray(data.sessions)) {
                         throw new Error('回應格式錯誤');
                     }
-                    return data.sessions;
+                    return data;
                 })
                 .catch(function(error) {
                     console.warn('📊 載入會話失敗:', url, error);
@@ -621,12 +637,23 @@
                 });
         }
 
-        Promise.all([
+        return Promise.all([
             fetchSessions('/api/load-session-history'),
             fetchSessions('/api/all-sessions')
         ]).then(function(results) {
-            const stored = results[0];
-            const live = results[1];
+            if (sequence !== self.loadSequence) return;
+            const [archive, active] = results;
+            // 两个请求之间可能已切换项目。只合并服务端确认属于同一轮的结果。
+            if (!active || !active.session_id || !archive ||
+                archive.session_id !== active.session_id || archive.project_key !== active.project_key) {
+                self.historySessionId = null;
+                return;
+            }
+            if (active.project_key !== self.historyProject) self.sessionHistory = [];
+            self.historyProject = active.project_key;
+            self.historySessionId = active.session_id;
+            const stored = archive.sessions;
+            const live = active.sessions;
 
             // 依序疊上存檔、頁面記憶體裡的歷史、伺服器實時資料：同一個 session_id 以伺服器為準，
             // 前面才有的欄位（completed_at、saved_at 等）保留
@@ -711,107 +738,33 @@
      * 保存會話快照到伺服器
      */
     SessionDataManager.prototype.saveSessionSnapshot = function(sessions) {
-        const data = {
+        if (!this.historySessionId) return;
+        const body = JSON.stringify({
+            session_id: this.historySessionId,
             sessions: sessions,
             lastCleanup: TimeUtils.getCurrentTimestamp()
-        };
-
-        const lang = window.i18nManager ? window.i18nManager.getCurrentLanguage() : 'zh-TW';
-        fetch('/api/save-session-history?lang=' + lang, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-            },
-            body: JSON.stringify(data)
-        })
-        .then(function(response) {
-            if (response.ok) {
-                console.log('📊 已保存會話快照到伺服器，包含', data.sessions.length, '個會話');
-                return response.json();
-            } else {
-                throw new Error('伺服器回應錯誤: ' + response.status);
-            }
-        })
-        .then(function(result) {
-            if (result.messageCode && window.i18nManager) {
-                const message = window.i18nManager.t(result.messageCode, result.params);
-                console.log('📊 會話快照保存回應:', message);
-            } else {
-                console.log('📊 會話快照保存回應:', result.message);
-            }
-        })
-        .catch(function(error) {
-            console.error('📊 保存會話快照到伺服器失敗:', error);
         });
+        // 同一标签页按产生顺序写快照，旧会话未送达的写请求会被服务端拒绝。
+        this.saveQueue = this.saveQueue.then(async function() {
+            const response = await fetch('/api/save-session-history', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: body
+            });
+            if (!response.ok) throw new Error('History save failed: ' + response.status);
+        }).catch(function(error) {
+            console.error('History save failed', error);
+        });
+        return this.saveQueue;
     };
 
-    /**
-     * 保存會話歷史到伺服器
-     */
     SessionDataManager.prototype.saveToServer = function() {
-        const data = {
-            sessions: this.sessionHistory,
-            lastCleanup: TimeUtils.getCurrentTimestamp()
-        };
-
-        const lang = window.i18nManager ? window.i18nManager.getCurrentLanguage() : 'zh-TW';
-        fetch('/api/save-session-history?lang=' + lang, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-            },
-            body: JSON.stringify(data)
-        })
-        .then(function(response) {
-            if (response.ok) {
-                console.log('📊 已保存', data.sessions.length, '個會話到伺服器');
-                return response.json();
-            } else {
-                throw new Error('伺服器回應錯誤: ' + response.status);
-            }
-        })
-        .then(function(result) {
-            if (result.messageCode && window.i18nManager) {
-                const message = window.i18nManager.t(result.messageCode, result.params);
-                console.log('📊 伺服器保存回應:', message);
-            } else {
-                console.log('📊 伺服器保存回應:', result.message);
-            }
-        })
-        .catch(function(error) {
-            console.error('📊 保存會話歷史到伺服器失敗:', error);
-        });
+        return this.saveSessionSnapshot(this.sessionHistory);
     };
 
-    /**
-     * 清空伺服器端的會話歷史
-     */
     SessionDataManager.prototype.clearServerData = function() {
-        const emptyData = {
-            sessions: [],
-            lastCleanup: TimeUtils.getCurrentTimestamp()
-        };
-
-        fetch('/api/save-session-history', {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-            },
-            body: JSON.stringify(emptyData)
-        })
-        .then(function(response) {
-            if (response.ok) {
-                console.log('📊 已清空伺服器端的會話歷史');
-            } else {
-                throw new Error('伺服器回應錯誤: ' + response.status);
-            }
-        })
-        .catch(function(error) {
-            console.error('📊 清空伺服器端會話歷史失敗:', error);
-        });
+        return this.saveSessionSnapshot([]);
     };
-
-
 
     /**
      * 清理過期的會話，回傳清掉的數量
@@ -950,8 +903,11 @@
      * 清理資源
      */
     SessionDataManager.prototype.cleanup = function() {
+        this.loadSequence++;
         this.currentSession = null;
         this.sessionHistory = [];
+        this.historyProject = null;
+        this.historySessionId = null;
         this.lastStatusUpdate = null;
         this.sessionStats = {
             todayCount: 0,

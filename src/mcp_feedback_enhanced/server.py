@@ -37,6 +37,7 @@ from pydantic import Field
 
 # 導入統一的調試功能
 from .debug import server_debug_log as debug_log
+from .debug import user_notice
 
 # 導入多語系支援
 # 導入錯誤處理框架
@@ -45,6 +46,7 @@ from .utils.error_handler import ErrorHandler, ErrorType
 # 導入資源管理器
 from .utils.resource_manager import create_temp_file
 from .web import launch_web_feedback_ui as web_launch
+from .web.models.feedback_session import FeedbackConflictError
 from .web.utils.browser import is_wsl_environment
 
 
@@ -622,9 +624,10 @@ async def interactive_feedback(
     debug_log("使用介面: Web UI")
 
     try:
-        # 確保專案目錄存在
-        if not os.path.exists(project_directory):
-            project_directory = os.getcwd()
+        # 无效目录不能回退到进程工作目录，否则不同项目可能领取同一份反馈。
+        if not os.path.isdir(project_directory):
+            message = "项目目录不可用，请核对 project_directory 后重试。"
+            return [TextContent(type="text", text=message)]
         project_directory = os.path.abspath(project_directory)
 
         # 使用 Web 模式
@@ -639,10 +642,11 @@ async def interactive_feedback(
                 resolve_soft_timeout(),
                 is_continue_waiting(summary),
             )
+        except FeedbackConflictError as e:
+            return [TextContent(type="text", text=str(e))]
         except TimeoutError as e:
             # 等待窗口結束或使用者關閉了介面：不是錯誤，是「暫時沒有回饋」的正常結果。
-            # 只包住等待本身——之後的存檔／圖片處理若拋 TimeoutError（OSError
-            # ETIMEDOUT 亦屬此類），是真的錯誤，不能把已取得的回饋說成沒回應。
+            # 只处理等待超时，存档超时不能把已取得的反馈变成「未回复」。
             debug_log(f"未取得使用者回饋: {e}")
             return [TextContent(type="text", text=no_response_text(str(e)))]
 
@@ -650,9 +654,6 @@ async def interactive_feedback(
         # 表達），出現說明內部狀態異常。不能當成使用者主動取消而讓 AI 結束對話
         if not result:
             return [TextContent(type="text", text=no_response_text("未取得回馈结果"))]
-
-        # 儲存詳細結果
-        save_feedback_to_file(result)
 
         # 建立回饋項目列表
         feedback_items = []
@@ -677,6 +678,12 @@ async def interactive_feedback(
             feedback_items.append(
                 TextContent(type="text", text=end_turn_reminder_text())
             )
+
+        # 临时文件只是副本。保存失败仍返回完整反馈，只记录异常类型以免泄露内容。
+        try:
+            save_feedback_to_file(result)
+        except Exception as e:
+            user_notice(f"反馈临时副本保存失败（{type(e).__name__}），仍返回本次反馈。")
 
         debug_log(f"回饋收集完成，共 {len(feedback_items)} 個項目")
         return feedback_items

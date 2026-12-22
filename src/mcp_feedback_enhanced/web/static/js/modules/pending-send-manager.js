@@ -230,14 +230,15 @@
 
         const serverText = data && typeof data.feedback === 'string' ? data.feedback : null;
         const feedback = serverText !== null ? serverText : (draft ? draft.feedback : '');
-        const images = draft && Array.isArray(draft.images) ? draft.images : [];
+        const serverImages = data && Array.isArray(data.images) ? data.images : null;
+        const images = serverImages || (draft && Array.isArray(draft.images) ? draft.images : []);
 
         this.ui.setFeedbackState(this.constants.FEEDBACK_WAITING);
         this.restoreDraft({ feedback: feedback, images: images });
 
         // 沒有本地暫存表示窗口期間重新整理過：文字能找回，圖片需要重新添加
         this.notify(
-            draft ?
+            draft || serverImages ?
                 translate('pendingSend.retracted', null, '已撤回，內容已放回輸入框，可以修改後重新提交') :
                 translate('pendingSend.retractedReload', null, '已撤回，文字已放回輸入框；圖片需要重新添加'),
             'success'

@@ -578,7 +578,7 @@
                             <!-- 提交按鈕放在回饋輸入框正上方、糾正面板之下：糾正面板常駐後，放在標題列離輸入框太遠 -->
                             <div class="input-label-row">
                                 <label class="input-label" data-i18n="feedback.textLabel">文字回饋</label>
-                                <button id="submitBtn" class="btn btn-success combined-submit-btn" data-i18n="buttons.submit">
+                                <button id="submitBtn" aria-live="polite" class="btn btn-success combined-submit-btn" data-i18n="buttons.submit">
                                     ✅ 提交回饋
                                 </button>
                             </div>
@@ -1168,7 +1168,7 @@
     <script src="/static/js/modules/utils/status-utils.js?v=2026102602"></script>
 
     <!-- 會話管理模組 -->
-    <script src="/static/js/modules/session/session-data-manager.js?v=2026102602"></script>
+    <script src="/static/js/modules/session/session-data-manager.js?v=2026122201"></script>
     <script src="/static/js/modules/session/session-ui-renderer.js?v=2026102602"></script>
     <script src="/static/js/modules/session/session-details-modal.js?v=2026102602"></script>
 
@@ -1188,19 +1188,19 @@
 
     <!-- 其他模組 -->
     <script src="/static/js/modules/utils.js?v=2026121101"></script>
-    <script src="/static/js/modules/websocket-manager.js?v=2026102602"></script>
+    <script src="/static/js/modules/websocket-manager.js?v=2026122201"></script>
     <script src="/static/js/modules/connection-monitor.js?v=2026102602"></script>
     <script src="/static/js/modules/session-manager.js?v=2026121101"></script>
     <script src="/static/js/modules/file-upload-manager.js?v=2026121101"></script>
-    <script src="/static/js/modules/image-handler.js?v=2026121101"></script>
+    <script src="/static/js/modules/image-handler.js?v=2026122201"></script>
     <script src="/static/js/modules/settings-manager.js?v=2026121101"></script>
-    <script src="/static/js/modules/ui-manager.js?v=2026121102"></script>
+    <script src="/static/js/modules/ui-manager.js?v=2026122201"></script>
     <script src="/static/js/modules/textarea-height-manager.js?v=2026102602"></script>
-    <script src="/static/js/modules/pending-send-manager.js?v=2026121101"></script>
+    <script src="/static/js/modules/pending-send-manager.js?v=2026122201"></script>
     <script src="/static/js/modules/interrupt-manager.js?v=2026121803"></script>
 
     <!-- 主應用程式 -->
-    <script src="/static/js/app.js?v=2026121601"></script>
+    <script src="/static/js/app.js?v=2026122201"></script>
     <script>
         // 等待所有模組載入完成後再初始化 FeedbackApp
         async function initializeApp() {
@@ -1256,7 +1256,7 @@
 
                 // 初始化 FeedbackApp（使用新的命名空間）
                 logger.debug('創建 FeedbackApp 實例...');
-                window.feedbackApp = new window.MCPFeedback.FeedbackApp(sessionId);
+                window.feedbackApp = new window.MCPFeedback.FeedbackApp(sessionId, {{ project_directory | default('') | tojson }});
 
                 // 初始化應用程式
                 logger.debug('初始化 FeedbackApp...');

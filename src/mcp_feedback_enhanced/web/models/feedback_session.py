@@ -87,6 +87,10 @@ RETRACT_WINDOW_MAX_SECONDS = 30
 INTERRUPT_HISTORY_LIMIT = 20
 
 
+class FeedbackConflictError(RuntimeError):
+    """当前调用不能接管反馈；原会话与页面保持不变。"""
+
+
 class SoftTimeoutError(TimeoutError):
     """单次等待窗口结束，但会话仍然有效：资源未清理，页面与草稿都保持原样。
 
@@ -368,6 +372,7 @@ class WebFeedbackSession:
             "status": self.status.value,
             "message": self.status_message,
             "feedback_completed": self.feedback_completed.is_set(),
+            "feedback_delivered": self.feedback_delivered,
             "has_websocket": self.websocket is not None,
             "created_at": self.created_at,
             "last_activity": self.last_activity,
@@ -387,6 +392,7 @@ class WebFeedbackSession:
             # 字段，页面就按旧行为（提交即送达、已提交后不能再输入）处理
             "capabilities": {
                 "retract_window": True,
+                "feedback_history": True,
                 "interrupt": True,
                 # 糾正可以附帶圖片；舊版伺服器沒有這個鍵，頁面據此隱藏圖片入口
                 "interrupt_images": True,
@@ -405,9 +411,11 @@ class WebFeedbackSession:
         pending = self.pending_send  # 引用赋值是原子的，字典建好后不再修改
         if pending is None:
             return None
+        # 浮点时间戳加减可能略超出原窗口，页面倒计时和等待宽限使用同一边界。
+        remaining = pending["deadline"] - time.monotonic()
         return {
             "window": pending["window"],
-            "remaining": max(0.0, pending["deadline"] - time.monotonic()),
+            "remaining": min(pending["window"], max(0.0, remaining)),
         }
 
     def is_active(self) -> bool:
@@ -698,22 +706,20 @@ class WebFeedbackSession:
                     # 只認「有沒有回饋」，不看狀態：清理叫醒時狀態是 EXPIRED／COMPLETED／
                     # ERROR，舊版只認 TIMEOUT，會把這些情況當成使用者提交，交給 AI 一份
                     # 空回饋，AI 無從分辨這是系統清理而不是使用者的決定
-                    gave_up = self.feedback_result is None
+                    # 同一事件可能唤醒多个等待者。检查、取走与标记必须在同一把锁内完成。
+                    if self.feedback_delivered:
+                        raise FeedbackConflictError("这条反馈已由其他调用取走。")
+                    if self.feedback_result is not None:
+                        result = {
+                            "interactive_feedback": self.feedback_result,
+                            "images": self.images.copy(),
+                            "settings": self.settings.copy(),
+                        }
+                        self.feedback_delivered = True
+                        return result
                     give_up_reason = self._give_up_reason()
-                if gave_up:
-                    debug_log(
-                        f"會話 {self.session_id} 未取得回饋即結束: {give_up_reason}"
-                    )
-                    await self._cleanup_resources_on_timeout()
-                    raise TimeoutError(give_up_reason)
-
-                debug_log(f"會話 {self.session_id} 收到用戶回饋")
-                self.feedback_delivered = True
-                return {
-                    "interactive_feedback": self.feedback_result or "",
-                    "images": self.images,
-                    "settings": self.settings,
-                }
+                debug_log(f"會話 {self.session_id} 未取得回饋即結束: {give_up_reason}")
+                raise TimeoutError(give_up_reason)
             if keep_alive_on_timeout:
                 # 软超时：会话、WebSocket 与页面上的草稿原样保留，等下一次调用接手。
                 # 刷新 last_activity，避免长时间等待被空闲清理误判为过期。
@@ -733,8 +739,8 @@ class WebFeedbackSession:
                 f"等待使用者回饋逾時（{actual_timeout}秒），介面已自動關閉"
             )
 
-        except SoftTimeoutError:
-            # 软超时不是故障：会话要保留，不能走下面的清理
+        except (SoftTimeoutError, FeedbackConflictError):
+            # 软超时或重复领取均不能清理会话，避免影响有效调用。
             raise
         except Exception as e:
             # 任何異常都要確保清理資源
@@ -748,6 +754,8 @@ class WebFeedbackSession:
         images: list[dict[str, Any]],
         settings: dict[str, Any] | None = None,
         retract_window: float = 0,
+        *,
+        history_record: dict[str, Any] | None = None,
     ):
         """
         提交回饋和圖片
@@ -763,13 +771,17 @@ class WebFeedbackSession:
         """
         window = self._normalize_retract_window(retract_window)
         if window > 0:
-            await self._begin_pending_send(feedback, images, settings, window)
+            await self._begin_pending_send(
+                feedback, images, settings, window, history_record
+            )
             return
 
         # 整段寫入在 outcome lock 內原子完成：等待端要嘛看到完整回饋，
         # 要嘛什麼都沒看到，不會拿到文字有了、圖片還沒處理完的半套。
         with self._outcome_lock:
-            committed = self._store_feedback_locked(feedback, images, settings)
+            committed = self._store_feedback_locked(
+                feedback, images, settings, history_record
+            )
 
         if not committed:
             await self._notify_already_submitted()
@@ -805,12 +817,17 @@ class WebFeedbackSession:
             or self.status == SessionStatus.COMPLETED
         )
 
-    def _finish_commit_locked(self, feedback: str) -> None:
+    def _finish_commit_locked(
+        self, feedback: str, history_record: dict[str, Any] | None
+    ) -> None:
         """設定與圖片都已寫入會話後：記下回饋、推進狀態、叫醒等待端
 
         呼叫端必須持有 _outcome_lock，且已確認沒有重複提交。
         """
         self.feedback_result = feedback
+        # 只有实际提交才记历史。撤回、校验失败、重复消息均不会走到这里。
+        if history_record is not None:
+            self.user_messages.append(history_record)
 
         # 等待中 →（進行中）→ 已提交反饋：沒有程式把會話推到 ACTIVE，
         # 所以從 WAITING 提交時先走一步 ACTIVE，照單向流轉進入 FEEDBACK_SUBMITTED
@@ -825,6 +842,7 @@ class WebFeedbackSession:
         feedback: str,
         images: list[dict[str, Any]],
         settings: dict[str, Any] | None,
+        history_record: dict[str, Any] | None,
     ) -> bool:
         """立即送達：處理圖片並寫進會話；呼叫端必須持有 _outcome_lock
 
@@ -836,7 +854,7 @@ class WebFeedbackSession:
         # 先設置設定，再處理圖片（因為處理圖片時需要用到設定）
         self.settings = settings or {}
         self.images = self._process_images(images)
-        self._finish_commit_locked(feedback)
+        self._finish_commit_locked(feedback, history_record)
         return True
 
     async def _begin_pending_send(
@@ -845,6 +863,7 @@ class WebFeedbackSession:
         images: list[dict[str, Any]],
         settings: dict[str, Any] | None,
         window: float,
+        history_record: dict[str, Any] | None,
     ) -> None:
         """進入撤回窗口：回饋暫存在服務端，到期由計時器送達
 
@@ -863,6 +882,7 @@ class WebFeedbackSession:
                 timer.daemon = True
                 self.pending_send = {
                     "token": token,
+                    "history_record": history_record,
                     "feedback": feedback,
                     # 圖片在這裡就處理好：到期時不再有可能失敗的步驟
                     "images": self._process_images(images, settings),
@@ -914,7 +934,7 @@ class WebFeedbackSession:
         # 圖片在進入窗口時已按待送達回饋自己帶的設定處理好，這裡直接寫入
         self.settings = pending["settings"]
         self.images = pending["images"]
-        self._finish_commit_locked(pending["feedback"])
+        self._finish_commit_locked(pending["feedback"], pending["history_record"])
         return True
 
     def _take_pending_send(self) -> dict[str, Any] | None:
@@ -942,10 +962,8 @@ class WebFeedbackSession:
 
     def _pending_send_remaining(self) -> float | None:
         """待送達回饋還剩多少秒到期；沒有待送達回饋時為 None"""
-        pending = self.pending_send
-        if pending is None:
-            return None
-        return max(0.0, float(pending["deadline"]) - time.monotonic())
+        info = self._pending_send_info()
+        return float(info["remaining"]) if info is not None else None
 
     async def retract_pending_send(self) -> bool:
         """撤回窗口內的回饋：取消計時器、回饋不送達，頁面可以修改後重發
@@ -963,9 +981,12 @@ class WebFeedbackSession:
         await self._send_json(
             {
                 **self._notification("SESSION_FEEDBACK_RETRACTED", "success"),
-                # 帶回被撤回的文字：頁面在窗口期間重新整理過、本地沒有草稿時也能放回輸入框。
-                # 圖片只存在原頁面的記憶體裡，重新整理後無法找回
+                # 页面刷新后内存中的图片已丢失，仅在撤回成功时回传，不塞入周期状态。
                 "feedback": pending["feedback"],
+                "images": [
+                    {**image, "data": base64.b64encode(image["data"]).decode("ascii")}
+                    for image in pending["images"]
+                ],
             }
         )
         return True
@@ -1066,6 +1087,8 @@ class WebFeedbackSession:
         return {
             "type": "notification",
             "code": self.get_message_code(key),
+            "session_id": self.session_id,
+            "feedback_delivered": self.feedback_delivered,
             "severity": severity,
             "status": self.status.value,
         }
@@ -1223,6 +1246,7 @@ class WebFeedbackSession:
                     {
                         "name": img["name"],
                         "data": image_bytes,  # 保存原始 bytes 數據
+                        **({"type": img["type"]} if img.get("type") else {}),
                         "size": len(image_bytes),
                     }
                 )

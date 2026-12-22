@@ -147,6 +147,20 @@ class TestImmediateSubmit:
 
 class TestWindowHoldsFeedback:
     @pytest.mark.asyncio
+    async def test_remaining_stays_inside_window(self, session, monkeypatch):
+        # 4096.0 + 0.3 再相减会略大于 0.3，固定会话时钟即可稳定复现。
+        now = 4096.0
+        clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
+        monkeypatch.setattr(fs_module, "time", clock)
+        await session.submit_feedback("倒计时", [], {}, retract_window=0.3)
+        assert session.get_status_info()["pending_send"]["remaining"] == 0.3
+        assert session._pending_send_remaining() == 0.3
+        now += 0.1
+        assert session._pending_send_remaining() == pytest.approx(0.2)
+        now += 0.3
+        assert session._pending_send_remaining() == 0
+
+    @pytest.mark.asyncio
     async def test_holds_then_delivers_on_due(self, session, page):
         await session.submit_feedback("你好", [], {"k": 1}, retract_window=0.3)
 
@@ -393,6 +407,107 @@ class TestInteractionWithSessionLifecycle:
 
         assert result["interactive_feedback"] == "窗口内的回复"
         assert env.manager.get_current_session() is session
+
+
+class TestBoundFeedback:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "action", ["submit_feedback", "retract_feedback", "flush_feedback"]
+    )
+    async def test_stale_page_cannot_change_current_round(
+        self, env, session, page, action
+    ):
+        if action != "submit_feedback":
+            await session.submit_feedback("新会话", [], {}, retract_window=20)
+        original = session.pending_send
+        await handle_websocket_message(
+            env.manager,
+            session,
+            {"type": action, "session_id": "old", "feedback": "旧会话"},
+        )
+        assert session.feedback_result is None
+        assert session.pending_send is original
+        assert page.sent[-1]["code"] == "feedback.sessionChanged"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("window", [0, 5])
+    @pytest.mark.parametrize("bad_data", ["!!!!", "YQ==?", "YWJjZA=="])
+    async def test_bad_image_rejects_entire_reply_and_allows_retry(
+        self, env, session, page, window, bad_data
+    ):
+        good = {"name": "ok.png", "data": "YQ==", "size": 1, "type": "image/png"}
+        message = {
+            "type": "submit_feedback",
+            "session_id": session.session_id,
+            "feedback": "请看图",
+            "settings": {"image_size_limit": 3},
+            "images": [good, dict(good, data=bad_data)],
+            "retract_window": window,
+            "recording": "full",
+        }
+        await handle_websocket_message(env.manager, session, message)
+        assert page.sent[-1]["code"] == "feedback.invalidImages"
+        assert not session.has_pending_feedback()
+        assert not session.user_messages and not session.feedback_completed.is_set()
+        assert not session.settings
+        await handle_websocket_message(
+            env.manager, session, dict(message, images=[good], retract_window=0)
+        )
+        assert session.images[0]["data"] == b"a"
+        assert len(session.user_messages) == 1
+
+    @pytest.mark.asyncio
+    async def test_retract_after_refresh_and_record_only_on_commit(
+        self, env, session, page
+    ):
+        image = {"name": "shot.png", "data": "YWJj", "type": "image/png", "size": 3}
+        message = {
+            "type": "submit_feedback",
+            "session_id": session.session_id,
+            "feedback": "附图",
+            "images": [image],
+            "retract_window": 20,
+            "recording": "full",
+        }
+        await handle_websocket_message(env.manager, session, message)
+        assert not session.user_messages
+        session.websocket = restored = FakeWebSocket()
+        await session.retract_pending_send()
+        assert restored.sent[-1]["images"] == [image]
+        assert not session.user_messages
+        await handle_websocket_message(env.manager, session, message)
+        await session.flush_pending_send()
+        await handle_websocket_message(env.manager, session, message)
+        assert len(session.user_messages) == 1
+        assert session.user_messages[0]["content"] == "附图"
+        assert "data" not in session.user_messages[0]["images"][0]
+        assert session.get_status_info()["feedback_delivered"] is False
+        assert restored.sent[-2]["session_id"] == session.session_id
+        await session.wait_for_feedback(2)
+        assert session.get_status_info()["feedback_delivered"] is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("level", ["basic", "disabled"])
+    async def test_history_respects_recording_level(self, env, session, level):
+        await handle_websocket_message(
+            env.manager,
+            session,
+            {
+                "type": "submit_feedback",
+                "session_id": session.session_id,
+                "feedback": "private",
+                "submission_method": "auto",
+                "recording": level,
+            },
+        )
+        if level == "basic":
+            record = session.user_messages[0]
+            assert (
+                record["content_length"] == 7 and record["submission_method"] == "auto"
+            )
+            assert "content" not in record and "images" not in record
+        else:
+            assert session.user_messages == []
 
 
 class TestWebSocketMessages:

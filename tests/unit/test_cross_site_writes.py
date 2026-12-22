@@ -132,9 +132,9 @@ class TestAllowsSameOriginJson:
         )
 
         assert response.status_code == 200
-        assert json.loads(history_file.read_text(encoding="utf-8"))["sessions"] == (
-            sessions
-        )
+        # 历史已按项目保存。合法写入能读回，原来的共享文件必须保持不变。
+        assert client.get("/api/load-session-history").json()["sessions"] == sessions
+        assert json.loads(history_file.read_text(encoding="utf-8")) == HISTORY
 
     def test_add_user_message(self, env):
         _, session, client, origin, _, _ = env
@@ -277,3 +277,80 @@ class TestWildcardBind:
             "/ws", headers={"Origin": f"http://{lan}", "Host": lan}
         ) as ws:
             assert ws.receive_json()["type"] == "connection_established"
+
+
+def test_reconnected_socket_does_not_inherit_new_session_id(env):
+    manager, previous, client, origin, _, _ = env
+    current = manager.create_session(previous.project_directory, "下一轮")
+    with client.websocket_connect("/ws", headers={"Origin": origin}) as ws:
+        assert ws.receive_json()["type"] == "connection_established"
+        assert ws.receive_json()["type"] == "session_updated"
+        for stale in ({}, {"session_id": previous.session_id}):
+            ws.send_json({"type": "submit_feedback", "feedback": "上一轮", **stale})
+            assert ws.receive_json()["code"] == "feedback.sessionChanged"
+            assert manager.current_session.feedback_result is None
+        ws.send_json(
+            {"type": "submit_feedback", "feedback": "本轮", "session_id": current}
+        )
+        assert ws.receive_json()["code"] == "session.feedbackSubmitted"
+        assert manager.current_session.feedback_result == "本轮"
+
+
+class TestProjectHistory:
+    def test_project_isolation_migration_and_clear(self, env, tmp_path):
+        manager, first, client, origin, _, legacy = env
+        other = str(tmp_path / "other")
+        old = {"session_id": "old", "project_directory": first.project_directory}
+        foreign = {"session_id": "different", "project_directory": other}
+        previous = [old, foreign, {"session_id": "unknown"}]
+        legacy.write_text(json.dumps(previous), encoding="utf-8")
+        headers = {"Origin": origin}
+
+        def load():
+            return client.get("/api/load-session-history").json()["sessions"]
+
+        def save(session_id, rows):
+            return client.post(
+                "/api/save-session-history",
+                headers=headers,
+                json={"session_id": session_id, "sessions": rows},
+            )
+
+        assert load() == [old]
+        assert save(first.session_id, [old, {"session_id": "new"}]).status_code == 200
+        second = manager.create_session(other, "other project")
+        assert load() == [foreign]
+        assert save(first.session_id, []).status_code == 409
+        assert save(second, [old]).status_code == 409
+        assert [
+            s["session_id"] for s in client.get("/api/all-sessions").json()["sessions"]
+        ] == [second]
+        assert save(second, []).status_code == 200
+        assert load() == []
+        manager.create_session(first.project_directory, "back")
+        assert [s["session_id"] for s in load()] == ["old", "new"]
+        assert json.loads(legacy.read_text(encoding="utf-8")) == previous
+
+    def test_atomic_save_failure_keeps_previous(self, env, monkeypatch):
+        _, session, client, origin, _, _ = env
+
+        def write(value):
+            return client.post(
+                "/api/save-session-history",
+                headers={"Origin": origin},
+                json={
+                    "session_id": session.session_id,
+                    "sessions": [{"session_id": value}],
+                },
+            )
+
+        assert write("before").status_code == 200
+
+        def fail_replace(*args):
+            raise OSError("write failed")
+
+        monkeypatch.setattr("os.replace", fail_replace)
+        assert write("after").status_code == 500
+        assert client.get("/api/load-session-history").json()["sessions"] == [
+            {"session_id": "before"}
+        ]

@@ -113,6 +113,131 @@ async def immediate_soft_timeout(self, *args, **kwargs):
     raise SoftTimeoutError("窗口结束")
 
 
+class TestFeedbackDelivery:
+    """通过实际 MCP 工具入口验证接续、并发和存档失败时的交付结果。"""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("state", ["waiting", "pending", "submitted"])
+    async def test_another_project_cannot_take_over(self, env, tmp_path, state):
+        session, page = new_waiting_session(env)
+        other = tmp_path / "other"
+        other.mkdir()
+        try:
+            if state != "waiting":
+                window = 30 if state == "pending" else 0
+                await session.submit_feedback("只给原项目", [], {}, window)
+            page.sent.clear()
+            result = await asyncio.wait_for(
+                server.interactive_feedback(
+                    project_directory=str(other),
+                    summary="新问题" if state == "submitted" else "继续等待",
+                ),
+                timeout=2,
+            )
+            assert "只给原项目" not in result[0].text
+            assert "其他项目" in result[0].text
+            assert env.manager.get_current_session() is session
+            assert not page.sent
+            if state == "waiting":
+                await session.submit_feedback("只给原项目", [], {})
+            elif state == "pending":
+                assert await session.flush_pending_send()
+            reply = await launch(env, "继续等待", continue_waiting=True)
+            assert reply["interactive_feedback"] == "只给原项目"
+        finally:
+            session._cleanup_sync_enhanced(CleanupReason.MANUAL)
+
+    @pytest.mark.asyncio
+    async def test_project_switch_does_not_copy_previous_summary(
+        self, env, monkeypatch, tmp_path
+    ):
+        previous, _ = new_waiting_session(env)
+        await previous.submit_feedback("第一轮", [], {})
+        await launch(env)
+        other = tmp_path / "other"
+        other.mkdir()
+        monkeypatch.setattr(
+            WebFeedbackSession, "wait_for_feedback", immediate_soft_timeout
+        )
+        with pytest.raises(SoftTimeoutError):
+            await web_main.launch_web_feedback_ui(
+                str(other), "继续等待", soft_timeout=1, continue_waiting=True
+            )
+        current = env.manager.get_current_session()
+        assert current.project_directory == str(other)
+        assert current.summary != previous.summary
+
+    @pytest.mark.asyncio
+    async def test_invalid_project_never_falls_back_to_cwd(self, env, monkeypatch):
+        monkeypatch.chdir(env.project_dir)
+        session, _ = new_waiting_session(env)
+        await session.submit_feedback("保留在原项目", [], {})
+        result = await server.interactive_feedback(
+            project_directory="missing-project", summary="继续等待"
+        )
+        assert "项目目录" in result[0].text
+        assert "保留在原项目" not in result[0].text
+        assert session.has_pending_feedback()
+
+    @pytest.mark.asyncio
+    async def test_overlapping_retries_deliver_once(self, env, monkeypatch):
+        session, _ = new_waiting_session(env)
+        await session.submit_feedback("这一条只能收到一次", [], {})
+        saved: list[dict] = []
+        monkeypatch.setattr(server, "save_feedback_to_file", saved.append)
+        results = await asyncio.gather(
+            *(
+                server.interactive_feedback(
+                    project_directory=env.project_dir, summary="继续等待"
+                )
+                for _ in range(2)
+            )
+        )
+        assert sum("这一条只能收到一次" in r[0].text for r in results) == 1
+        assert sum("其他调用" in r[0].text for r in results) == 1
+        assert len(saved) == 1
+        assert env.manager.get_current_session() is session
+        assert not session.has_pending_feedback()
+
+    @pytest.mark.asyncio
+    async def test_only_one_waiter_can_take_the_same_reply(self, env):
+        session, _ = new_waiting_session(env)
+        await session.submit_feedback("单次交付", [], {})
+        results = await asyncio.gather(
+            session.wait_for_feedback(5),
+            session.wait_for_feedback(5),
+            return_exceptions=True,
+        )
+        assert sum(isinstance(r, dict) for r in results) == 1
+        assert sum(isinstance(r, RuntimeError) for r in results) == 1
+        assert not session._cleanup_done
+        assert session.status == SessionStatus.FEEDBACK_SUBMITTED
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("error", [OSError, TimeoutError, TypeError])
+    async def test_save_failure_preserves_text_and_image(
+        self, env, monkeypatch, error, capsys
+    ):
+        session, _ = new_waiting_session(env)
+        image = {"name": "test.png", "data": b"hi", "size": 2}
+        await session.submit_feedback("存档失败也要送达", [image], {})
+
+        def fail_save(_result):
+            raise error("private-file-name")
+
+        monkeypatch.setattr(server, "save_feedback_to_file", fail_save)
+        items = await server.interactive_feedback(
+            project_directory=env.project_dir, summary="继续等待"
+        )
+        assert "存档失败也要送达" in items[0].text
+        assert isinstance(items[1], ImageContent) and items[1].data == "aGk="
+        assert items[-1].text == server.end_turn_reminder_text()
+        assert not session.has_pending_feedback()
+        stderr = capsys.readouterr().err
+        assert error.__name__ in stderr
+        assert "private-file-name" not in stderr
+
+
 class TestResumeWatchState:
     """会话层：软超时返回后「等 AI 接续调用」的观察状态"""
 

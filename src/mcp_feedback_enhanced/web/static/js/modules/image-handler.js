@@ -36,9 +36,11 @@
             maxFileSize: this.imageSizeLimit,
             enableBase64Detail: this.enableBase64Detail,
             onFileAdd: function(fileData) {
+                if (options.onImagesChanged) options.onImagesChanged();
                 console.log('📁 檔案已添加:', fileData.name);
             },
             onFileRemove: function(fileData, index) {
+                if (options.onImagesChanged) options.onImagesChanged();
                 console.log('🗑️ 檔案已移除:', fileData.name);
             },
             onSettingsChange: function() {

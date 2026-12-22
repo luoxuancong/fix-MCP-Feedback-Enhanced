@@ -17,10 +17,14 @@
     /**
      * 主應用程式建構函數
      */
-    function FeedbackApp(sessionId) {
+    function FeedbackApp(sessionId, projectDirectory) {
         // 會話信息
         this.sessionId = sessionId;
-        this.currentSessionId = null;
+        this.currentSessionId = sessionId;
+        this.currentProject = projectDirectory;
+        this.awaitingStatus = true;
+        this.inFlight = null;
+        this.draftNeedsReview = false;
 
         // 模組管理器
         this.webSocketManager = null;
@@ -79,16 +83,6 @@
             false
         );
 
-        // WebSocket 訊息依類型分開防抖：只有整份快照類訊息（狀態、會話資訊）同類 50ms 內只處理最後一則；
-        // 其他類型直接處理，避免心跳回應等訊息蓋掉前一則不同類型的訊息
-        this._debouncedWebSocketHandlers = Object.create(null);
-        ['status_update', 'session_updated'].forEach(function(type) {
-            this._debouncedWebSocketHandlers[type] = window.MCPFeedback.Utils.DOM.debounce(
-                this._originalHandleWebSocketMessage.bind(this),
-                50,
-                false
-            );
-        }, this);
     };
 
     /**
@@ -207,6 +201,7 @@
                         // 7. 初始化 WebSocket 管理器
                         self.webSocketManager = new window.MCPFeedback.WebSocketManager({
                             connectionMonitor: self.connectionMonitor,
+                            getSessionId: function() { return self.currentSessionId; },
                             onOpen: function() {
                                 self.handleWebSocketOpen();
                             },
@@ -228,6 +223,7 @@
                         // 8. 初始化圖片處理器
                         self.imageHandler = new window.MCPFeedback.ImageHandler({
                             imageSizeLimit: settings.imageSizeLimit,
+                            onImagesChanged: function() { self.onDraftInput(); },
                             enableBase64Detail: settings.enableBase64Detail,
                             layoutMode: settings.layoutMode,
                             onSettingsChange: function() {
@@ -315,6 +311,11 @@
             // 取消按鈕事件 - 已移除取消按鈕，保留 ESC 快捷鍵功能
 
             // 複製用戶內容按鈕
+            const input = window.MCPFeedback.Utils.safeQuerySelector('#combinedFeedbackText');
+            if (input) {
+                input.addEventListener('input', function() { self.onDraftInput(); });
+            }
+
             const copyUserFeedback = window.MCPFeedback.Utils.safeQuerySelector('#copyUserFeedback');
             if (copyUserFeedback) {
                 copyUserFeedback.addEventListener('click', function(e) {
@@ -370,6 +371,7 @@
 
         return new Promise(function(resolve) {
             window.addEventListener('beforeunload', function() {
+                self.saveDraft();
                 self.cleanup();
             });
 
@@ -644,7 +646,7 @@
         const self = this;
         this.pendingSendManager = new feedbackModules.PendingSendManager({
             send: function(message) {
-                return self.webSocketManager.send(message);
+                return self.webSocketManager.send({ ...message, session_id: self.currentSessionId });
             },
             view: view,
             ui: this.uiManager,
@@ -652,8 +654,8 @@
             restoreDraft: function(draft) {
                 self.restoreFeedbackDraft(draft);
             },
-            recordMessage: function(feedbackData) {
-                self.recordUserMessage(feedbackData);
+            recordMessage: function() {
+                self.confirmSubmission();
             },
             notify: function(text, type) {
                 feedbackModules.Utils.showMessage(text, type);
@@ -758,6 +760,9 @@
             });
         }
 
+        this.inFlight = null;
+        this.draftNeedsReview = true;
+        this.saveDraft();
         if (input) {
             input.focus();
         }
@@ -767,18 +772,107 @@
      * 處理 WebSocket 開啟
      */
     FeedbackApp.prototype.handleWebSocketOpen = function() {
-        console.log('🔗 WebSocket 連接已開啟');
+        // WebSocket 打开并不代表服务端仍在等待同一轮回复。get_status 返回后再决定。
+        this.awaitingStatus = true;
+    };
 
-        // 如果有待處理的提交，處理它
-        if (this.pendingSubmission) {
-            console.log('🔄 處理待提交的回饋');
-            this.submitFeedbackInternal(this.pendingSubmission);
-            this.pendingSubmission = null;
+    FeedbackApp.prototype.onDraftInput = function() {
+        // 离线点击后又编辑了内容，取消旧快照的自动补发。
+        if (this.pendingSubmission) this.draftNeedsReview = true;
+        this.pendingSubmission = null;
+        clearTimeout(this.draftTimer);
+        this.draftTimer = setTimeout(() => this.saveDraft(), 250);
+    };
+
+    FeedbackApp.prototype.saveDraft = function() {
+        if (!this.currentSessionId || !this.uiManager) return;
+        const constants = window.MCPFeedback.Utils.CONSTANTS;
+        if (this.uiManager.getFeedbackState() === constants.FEEDBACK_SUBMITTED) return;
+        const input = window.MCPFeedback.Utils.safeQuerySelector('#combinedFeedbackText');
+        if (!input) return;
+        const draft = { feedback: input.value, images: this.imageHandler ? this.imageHandler.getImages() : [] };
+        const key = 'mcp-feedback.draft.' + this.currentSessionId;
+        try {
+            if (!window.sessionStorage) return;
+            if (!draft.feedback && !draft.images.length) {
+                window.sessionStorage.removeItem(key);
+            } else {
+                window.sessionStorage.setItem(key, JSON.stringify(draft));
+            }
+            this.draftWarning = false;
+        } catch (error) {
+            // 图片太大时尽量保住文字，避免刷新后误恢复之前的图片。
+            try {
+                window.sessionStorage.removeItem(key);
+                window.sessionStorage.setItem(key, JSON.stringify({ feedback: draft.feedback, images: [] }));
+            } catch (storageError) {
+                console.warn('Draft storage unavailable', storageError.name);
+            }
+            if (!this.draftWarning) {
+                this.draftWarning = true;
+                this.warnDraft('feedback.draftLimit');
+            }
+        }
+    };
+
+    FeedbackApp.prototype.restoreSavedDraft = function() {
+        if (!this.currentSessionId) return;
+        const input = window.MCPFeedback.Utils.safeQuerySelector('#combinedFeedbackText');
+        if (!input || input.value || (this.imageHandler && this.imageHandler.getImages().length)) return;
+        try {
+            if (!window.sessionStorage) return;
+            const draft = JSON.parse(window.sessionStorage.getItem('mcp-feedback.draft.' + this.currentSessionId));
+            if (draft && typeof draft.feedback === 'string' && Array.isArray(draft.images)) {
+                this.restoreFeedbackDraft(draft);
+            }
+        } catch (error) {
+            console.warn('Draft restore failed', error.name);
+        }
+    };
+
+    FeedbackApp.prototype.warnDraft = function(key) {
+        const utils = window.MCPFeedback.Utils;
+        utils.showMessage(window.i18nManager ? window.i18nManager.t(key) : key, utils.CONSTANTS.MESSAGE_WARNING);
+    };
+
+    FeedbackApp.prototype.confirmSubmission = function() {
+        const sent = this.inFlight;
+        this.inFlight = null;
+        this.pendingSubmission = null;
+        this.draftNeedsReview = false;
+        if (sent && !sent.serverRecords && sent.session_id === this.currentSessionId) {
+            this.recordUserMessage(sent);
+        }
+        if (this.currentSessionId) {
+            try {
+                if (window.sessionStorage) window.sessionStorage.removeItem('mcp-feedback.draft.' + this.currentSessionId);
+            } catch (error) {
+                console.warn('Draft cleanup failed', error.name);
+            }
+        }
+    };
+
+    FeedbackApp.prototype.rejectSubmission = function(key) {
+        this.inFlight = null;
+        this.pendingSubmission = null;
+        this.draftNeedsReview = true;
+        if (this.pendingSendManager) this.pendingSendManager.discardDraft();
+        if (this.uiManager) {
+            this.uiManager.submitFailed = true;
+            this.uiManager.setFeedbackState(window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_WAITING);
+        }
+        this.saveDraft();
+        const utils = window.MCPFeedback.Utils;
+        utils.showMessage(window.i18nManager ? window.i18nManager.t(key) : key, utils.CONSTANTS.MESSAGE_ERROR);
+        if (this.settingsManager && this.settingsManager.get('sessionTimeoutEnabled')) {
+            this.webSocketManager.updateSessionTimeoutSettings({
+                enabled: true, seconds: this.settingsManager.get('sessionTimeoutSeconds')
+            });
         }
     };
 
     /**
-     * 處理 WebSocket 訊息（原始版本，供防抖使用）
+     * 按接收顺序处理会话快照与提交确认
      */
     FeedbackApp.prototype._originalHandleWebSocketMessage = function(data) {
         console.log('📨 處理 WebSocket 訊息:', data);
@@ -798,6 +892,17 @@
                 this._originalHandleSessionUpdated(data);
                 break;
             case 'notification':
+                if (data.code === 'feedback.sessionChanged') {
+                    this.rejectSubmission(data.code);
+                    this.awaitingStatus = true;
+                    this.webSocketManager.requestSessionStatus();
+                    break;
+                }
+                if (data.session_id && data.session_id !== this.currentSessionId) break;
+                if (data.code === 'feedback.invalidImages') {
+                    this.rejectSubmission(data.code);
+                    break;
+                }
                 console.log('📢 收到通知:', data);
                 // 處理 FEEDBACK_SUBMITTED 通知
                 if (data.code === 'session.feedbackSubmitted' || data.code === 'FEEDBACK_SUBMITTED' || data.code === 201) {
@@ -816,6 +921,7 @@
                         this.pendingSendManager.enter(data.pending_send);
                     }
                 } else if (data.code === 'session.feedbackRetracted') {
+                    this.inFlight = null;
                     if (this.pendingSendManager) {
                         this.pendingSendManager.onRetracted(data);
                     }
@@ -838,22 +944,18 @@
     };
 
     /**
-     * 處理 WebSocket 訊息（status_update、session_updated 依類型防抖，其他類型直接處理）
+     * 会话快照不能延后到下一条提交确认之后处理，否则状态会被旧消息覆盖。
      */
     FeedbackApp.prototype.handleWebSocketMessage = function(data) {
-        const debounced = this._debouncedWebSocketHandlers && this._debouncedWebSocketHandlers[data.type];
-        if (debounced) {
-            debounced(data);
-        } else {
-            this._originalHandleWebSocketMessage(data);
-        }
+        this._originalHandleWebSocketMessage(data);
     };
 
     /**
      * 處理 WebSocket 關閉
      */
     FeedbackApp.prototype.handleWebSocketClose = function(event) {
-        console.log('🔗 WebSocket 連接已關閉');
+        this.awaitingStatus = true;
+        this.saveDraft();
 
         // 重置回饋狀態，避免卡在處理狀態
         if (this.uiManager && this.uiManager.getFeedbackState() === window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_PROCESSING) {
@@ -872,6 +974,8 @@
         }
 
         // 使用 UI 管理器設置狀態
+        this.confirmSubmission();
+        this.uiManager.feedbackDelivered = this.uiManager.feedbackDelivered || data.feedback_delivered === true;
         this.uiManager.setFeedbackState(window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_SUBMITTED);
         this.uiManager.setLastSubmissionTime(Date.now());
 
@@ -898,10 +1002,8 @@
             window.MCPFeedback.Utils.showMessage(data.message || successMessage, window.MCPFeedback.Utils.CONSTANTS.MESSAGE_SUCCESS);
         }
 
-        // 更新 AI 摘要區域顯示「已送出反饋」狀態
-        const submittedMessage = window.i18nManager ? window.i18nManager.t('feedback.submittedWaiting') : '已送出回饋，等待下次 MCP 呼叫...';
-        this.updateSummaryStatus(submittedMessage);
-        
+        this.renderDeliveryStatus();
+
         // 刷新會話列表以顯示最新狀態
         this.refreshSessionList();
 
@@ -1005,188 +1107,62 @@
                 window.MCPFeedback.Utils.CONSTANTS.MESSAGE_SUCCESS
             );
 
-            // 局部更新頁面內容而非開啟新視窗
-            const self = this;
-            setTimeout(function() {
-                console.log('🔄 執行局部更新頁面內容');
-
-                // 必須在任何狀態被重置之前判斷：上一輪是否已送出，決定表單要不要清空
-                const shouldClearForm = self.shouldClearFeedbackOnNewSession();
-
-                // 1. 更新會話資訊
-                if (data.session_info) {
-                    self.currentSessionId = data.session_info.session_id;
-                    console.log('📋 新會話 ID:', self.currentSessionId);
-                }
-
-                // 2. 刷新頁面內容（AI 摘要、表單等）
-                self.refreshPageContent();
-
-                // 3. 重置表單狀態：只清掉已送出的內容，使用者還沒送出的草稿（文字與圖片）保留
-                if (shouldClearForm) {
-                    self.clearFeedback();
-                } else {
-                    console.log('📝 上一輪回饋尚未送出，保留草稿');
-                }
-
-                // 3.1 舊會話的撤回窗口與糾正面板隨會話一起作廢（要在重置回饋狀態之前，與狀態同步切換）
-                if (self.pendingSendManager) {
-                    self.pendingSendManager.reset();
-                }
-                if (self.interruptManager) {
-                    self.interruptManager.reset();
-                }
-
-                // 4. 重置回饋狀態為等待中
-                if (self.uiManager) {
-                    self.uiManager.setFeedbackState(window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_WAITING, self.currentSessionId);
-                }
-                
-                // 5. 重新啟動會話超時計時器（如果已啟用）
-                if (self.settingsManager && self.settingsManager.get('sessionTimeoutEnabled')) {
-                    console.log('🔄 新會話創建，重新啟動會話超時計時器');
-                    const timeoutSettings = {
-                        enabled: self.settingsManager.get('sessionTimeoutEnabled'),
-                        seconds: self.settingsManager.get('sessionTimeoutSeconds')
-                    };
-                    self.webSocketManager.updateSessionTimeoutSettings(timeoutSettings);
-                }
-
-                // 6. 檢查並啟動自動提交
-                self.checkAndStartAutoSubmit();
-
-                console.log('✅ 局部更新完成，頁面已準備好接收新的回饋');
-            }, 500);
-
-            return; // 提前返回，不執行後續的局部更新邏輯
         }
 
-        // 播放音效通知
-        if (this.audioManager) {
-            this.audioManager.playNotification();
-        }
-
-        // 顯示更新通知
-        const updatedMessage = window.i18nManager ? window.i18nManager.t('session.updated') : '會話已更新';
-        window.MCPFeedback.Utils.showMessage(data.message || updatedMessage, window.MCPFeedback.Utils.CONSTANTS.MESSAGE_SUCCESS);
-
-        // 更新會話信息
-        if (data.session_info) {
-            const newSessionId = data.session_info.session_id;
-            console.log('📋 會話 ID 更新: ' + this.currentSessionId + ' -> ' + newSessionId);
-
-            // 保存舊會話到歷史記錄（在更新當前會話之前）
-            if (this.currentSessionId && this.sessionManager && this.currentSessionId !== newSessionId) {
-                console.log('📋 嘗試獲取當前會話數據...');
-                // 從 SessionManager 獲取當前會話的完整數據
-                const currentSessionData = this.sessionManager.getCurrentSessionData();
-                console.log('📋 從 currentSession 獲取數據:', this.currentSessionId);
-
-                if (currentSessionData) {
-                    // 計算實際持續時間
-                    const now = Date.now() / 1000;
-                    let duration = 300; // 預設 5 分鐘
-
-                    if (currentSessionData.created_at) {
-                        let createdAt = currentSessionData.created_at;
-                        // 處理時間戳格式
-                        if (createdAt > 1e12) {
-                            createdAt = createdAt / 1000;
-                        }
-                        duration = Math.max(1, Math.round(now - createdAt));
-                    }
-
-                    const oldSessionData = {
-                        session_id: this.currentSessionId,
-                        status: 'completed',
-                        created_at: currentSessionData.created_at || (now - duration),
-                        completed_at: now,
-                        duration: duration,
-                        project_directory: currentSessionData.project_directory,
-                        summary: currentSessionData.summary
-                    };
-
-                    console.log('📋 準備將舊會話加入歷史記錄:', oldSessionData);
-
-                    // 先更新當前會話 ID，再調用 addSessionToHistory
-                    this.currentSessionId = newSessionId;
-
-                    // 更新會話管理器的當前會話（這樣 addSessionToHistory 檢查時就不會認為是當前活躍會話）
-                    if (this.sessionManager) {
-                        this.sessionManager.updateCurrentSession(data.session_info);
-                    }
-
-                    // 現在可以安全地將舊會話加入歷史記錄
-                    this.sessionManager.dataManager.addSessionToHistory(oldSessionData);
-                } else {
-                    console.log('⚠️ 無法獲取當前會話數據，跳過歷史記錄保存');
-                    // 仍然需要更新當前會話 ID
-                    this.currentSessionId = newSessionId;
-                    // 更新會話管理器
-                    if (this.sessionManager) {
-                        this.sessionManager.updateCurrentSession(data.session_info);
-                    }
-                }
-            } else {
-                // 沒有舊會話或會話 ID 相同，直接更新
-                this.currentSessionId = newSessionId;
-                // 更新會話管理器
-                if (this.sessionManager) {
-                    this.sessionManager.updateCurrentSession(data.session_info);
-                }
-            }
-
-            // 檢查當前狀態，只有在非已提交狀態時才重置
-            const currentState = this.uiManager.getFeedbackState();
-            if (currentState === window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_PENDING_SEND) {
-                // 回饋還在撤回窗口內：保持倒數狀態，重置會讓倒數條和按鈕對不上
-                this.uiManager.setFeedbackState(window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_PENDING_SEND, newSessionId);
-                console.log('🔒 會話更新：保護撤回窗口狀態，不重置');
-            } else if (currentState !== window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_SUBMITTED) {
-                this.uiManager.setFeedbackState(window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_WAITING, newSessionId);
-                console.log('🔄 會話更新：重置回饋狀態為等待新回饋');
-            } else {
-                console.log('🔒 會話更新：保護已提交狀態，不重置');
-                // 更新會話ID但保持已提交狀態
-                this.uiManager.setFeedbackState(window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_SUBMITTED, newSessionId);
-            }
-
-            // 檢查並啟動自動提交（如果條件滿足）
-            const self = this;
-            setTimeout(function() {
-                self.checkAndStartAutoSubmit();
-            }, 200); // 延遲確保狀態更新完成
-
-            // 更新頁面標題
-            if (data.session_info.project_directory) {
-                const projectName = data.session_info.project_directory.split(/[/\\]/).pop();
-                document.title = 'MCP Feedback - ' + projectName;
-            }
-
-            // 使用局部更新替代整頁刷新
+        if (data.session_info && data.session_info.session_id) {
+            this.selectSession(data.session_info);
             this.refreshPageContent();
-        } else {
-            console.log('⚠️ 會話更新沒有包含會話信息，僅重置狀態');
-            this.uiManager.setFeedbackState(window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_WAITING);
+            // 新会话通知只含摘要，必须获取完整状态后才能补发或启动自动提交。
+            this.awaitingStatus = true;
+            this.webSocketManager.requestSessionStatus();
         }
+    };
 
-        console.log('✅ 會話更新處理完成');
+    FeedbackApp.prototype.selectSession = function(info) {
+        const changed = this.currentSessionId && this.currentSessionId !== info.session_id;
+        if (changed) {
+            const otherProject = this.currentProject && info.project_directory &&
+                this.currentProject !== info.project_directory;
+            const input = window.MCPFeedback.Utils.safeQuerySelector('#combinedFeedbackText');
+            const hasDraft = (input && input.value) || (this.imageHandler && this.imageHandler.getImages().length);
+            const preserve = hasDraft && (!this.shouldClearFeedbackOnNewSession() || this.inFlight);
+            if (preserve) this.saveDraft();
+            if (this.autoSubmitManager) this.autoSubmitManager.stop();
+            if (this.pendingSendManager) this.pendingSendManager.reset();
+            if (this.interruptManager) this.interruptManager.reset();
+            this.pendingSubmission = null;
+            this.inFlight = null;
+            this.draftNeedsReview = !!preserve && !otherProject;
+            if (!this.draftNeedsReview) this.clearFeedback();
+            if (preserve) this.warnDraft(otherProject ? 'feedback.projectChanged' : 'feedback.sessionChanged');
+            if (this.uiManager) {
+                this.uiManager.feedbackDelivered = false;
+                this.uiManager.submitFailed = false;
+                this.uiManager.setFeedbackState(window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_WAITING, info.session_id);
+            }
+            if (this.settingsManager && this.settingsManager.get('sessionTimeoutEnabled')) {
+                this.webSocketManager.updateSessionTimeoutSettings({
+                    enabled: true, seconds: this.settingsManager.get('sessionTimeoutSeconds')
+                });
+            }
+        }
+        this.currentSessionId = info.session_id;
+        this.currentProject = info.project_directory || this.currentProject;
+        if (changed && this.draftNeedsReview) this.saveDraft();
+        return !!changed;
     };
 
     /**
-     * 處理狀態更新（由 _originalHandleWebSocketMessage 呼叫，訊息層已防抖）
+     * 先同步会话，再决定离线提交能否接续。
      */
     FeedbackApp.prototype._originalHandleStatusUpdate = function(statusInfo) {
         console.log('📊 處理狀態更新:', statusInfo);
 
         const sessionId = statusInfo.session_id;
-        console.log('🔍 狀態更新詳情:', {
-            currentSessionId: this.currentSessionId,
-            newSessionId: sessionId,
-            status: statusInfo.status,
-            message: statusInfo.message,
-            isNewSession: sessionId !== this.currentSessionId
-        });
+        if (!sessionId) return;
+        const reconnecting = this.awaitingStatus;
+        if (this.selectSession(statusInfo)) this.refreshPageContent();
+        this.awaitingStatus = false;
 
         // 更新 SessionManager 的狀態資訊
         if (this.sessionManager && this.sessionManager.updateStatusInfo) {
@@ -1197,17 +1173,6 @@
         if (statusInfo.project_directory) {
             const projectName = statusInfo.project_directory.split(/[/\\]/).pop();
             document.title = 'MCP Feedback - ' + projectName;
-        }
-
-        // 使用之前已聲明的 sessionId
-
-        // 前端只管理會話ID，所有狀態都從服務器獲取
-        console.log('📊 收到服務器狀態更新:', statusInfo.status, '會話ID:', sessionId);
-
-        // 更新當前會話ID
-        if (sessionId) {
-            this.currentSessionId = sessionId;
-            console.log('🔄 更新當前會話ID:', sessionId.substring(0, 8) + '...');
         }
 
         // 刷新會話列表以顯示最新狀態
@@ -1222,6 +1187,8 @@
 
         // 重新整理後本地回饋狀態會重設成等待中：伺服器端已收過回饋就回到已提交，擋住再次送出
         if (this.uiManager && (statusInfo.status === 'feedback_submitted' || statusInfo.status === 'completed')) {
+            this.confirmSubmission();
+            this.uiManager.feedbackDelivered = this.uiManager.feedbackDelivered || statusInfo.feedback_delivered === true;
             this.uiManager.setFeedbackState(window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_SUBMITTED, sessionId);
         }
 
@@ -1239,12 +1206,26 @@
         // 根據服務器狀態更新消息顯示
         switch (statusInfo.status) {
             case 'feedback_submitted':
-                const submittedMessage = window.i18nManager ? window.i18nManager.t('feedback.submittedWaiting') : '已送出回饋，等待下次 MCP 呼叫...';
-                this.updateSummaryStatus(submittedMessage);
+                this.renderDeliveryStatus();
                 break;
             case 'waiting':
                 if (holdingFeedback) {
                     // 回饋已提交、正在撤回窗口內：倒數條已說明狀態，也不能啟動自動提交
+                    break;
+                }
+                if (reconnecting && this.inFlight) {
+                    // 断线前已发出，但重连后服务端仍等待输入，保留草稿供用户确认重试。
+                    this.rejectSubmission('feedback.sendFailed');
+                    break;
+                }
+                if (this.inFlight) break;
+                if (reconnecting) this.restoreSavedDraft();
+                if (this.pendingSubmission) {
+                    const queued = this.pendingSubmission;
+                    this.pendingSubmission = null;
+                    if (queued.session_id === sessionId && this.canSubmitFeedback()) {
+                        this.submitFeedbackInternal(queued);
+                    }
                     break;
                 }
                 const waitingMessage = window.i18nManager ? window.i18nManager.t('feedback.waitingForUser') : '等待使用者回饋...';
@@ -1297,7 +1278,7 @@
             return false;
         }
 
-        const wsReady = this.webSocketManager && this.webSocketManager.isReady();
+        const wsReady = !this.awaitingStatus && this.webSocketManager && this.webSocketManager.isReady();
 
         console.log('🔍 提交檢查:', {
             wsReady: wsReady,
@@ -1322,11 +1303,12 @@
         } else if (feedbackState === window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_PENDING_SEND) {
             const pendingWarning = window.i18nManager ? window.i18nManager.t('pendingSend.alreadyPending') : '回饋正在等待送出，要修改請先點「撤回修改」';
             window.MCPFeedback.Utils.showMessage(pendingWarning, window.MCPFeedback.Utils.CONSTANTS.MESSAGE_WARNING);
-        } else if (!this.webSocketManager || !this.webSocketManager.isReady()) {
+        } else if (this.awaitingStatus || !this.webSocketManager || !this.webSocketManager.isReady()) {
             // 收集回饋數據，等待連接就緒後提交
             const feedbackData = this.collectFeedbackData(submissionMethod);
             if (feedbackData) {
                 this.pendingSubmission = feedbackData;
+                this.saveDraft();
                 const connectingMessage = window.i18nManager ? window.i18nManager.t('feedback.connectingMessage') : 'WebSocket 連線中，回饋將在連線就緒後自動提交...';
                 window.MCPFeedback.Utils.showMessage(connectingMessage, window.MCPFeedback.Utils.CONSTANTS.MESSAGE_INFO);
             }
@@ -1356,13 +1338,14 @@
         }
 
         return {
+            session_id: this.currentSessionId,
             feedback: feedback,
             images: images,
             settings: {
                 image_size_limit: this.imageHandler ? this.imageHandler.imageSizeLimit : 0,
                 enable_base64_detail: this.imageHandler ? this.imageHandler.enableBase64Detail : false
             },
-            // 只記進會話歷史，不送給伺服器
+            // 记录本次提交方式，自动提交不进入撤回窗口
             submission_method: submissionMethod === 'auto' ? 'auto' : 'manual'
         };
     };
@@ -1371,19 +1354,25 @@
      * 內部提交回饋方法
      */
     FeedbackApp.prototype.submitFeedbackInternal = function(feedbackData) {
-        console.log('📤 內部提交回饋...');
+        if (feedbackData.session_id && feedbackData.session_id !== this.currentSessionId) {
+            this.rejectSubmission('feedback.sessionChanged');
+            return;
+        }
 
         // 撤回窗口秒數；0 表示立即送達（功能未啟用、伺服器不支援或自動提交）
         const retractWindow = this.getRetractWindowSeconds(feedbackData);
 
         try {
-            if (retractWindow > 0) {
-                // 窗口內回饋可能被撤回：真正送達 AI 後才記入會話歷史，這裡先暫存
-                this.pendingSendManager.stashDraft(feedbackData);
-            } else {
-                // 1. 首先記錄用戶訊息到會話歷史（立即保存到伺服器）
-                this.recordUserMessage(feedbackData);
-            }
+            this.pendingSubmission = null;
+            this.draftNeedsReview = false;
+            this.saveDraft();
+            this.inFlight = {
+                ...feedbackData,
+                session_id: feedbackData.session_id || this.currentSessionId,
+                serverRecords: this.serverCapabilities.feedback_history === true
+            };
+            if (retractWindow > 0) this.pendingSendManager.stashDraft(feedbackData);
+            if (this.uiManager) this.uiManager.submitFailed = false;
 
             // 2. 設置處理狀態
             if (this.uiManager) {
@@ -1405,10 +1394,17 @@
             // 3. 發送回饋到 AI 助手
             const message = {
                 type: 'submit_feedback',
+                session_id: this.inFlight.session_id,
+                submission_method: feedbackData.submission_method,
                 feedback: feedbackData.feedback,
                 images: feedbackData.images,
                 settings: feedbackData.settings
             };
+            const history = this.sessionManager && this.sessionManager.dataManager;
+            if (this.inFlight.serverRecords) {
+                message.recording = history && history.isUserMessageRecordingEnabled() ?
+                    history.getUserMessagePrivacyLevel() : 'disabled';
+            }
             if (retractWindow > 0) {
                 message.retract_window = retractWindow;
             }
@@ -1426,18 +1422,7 @@
 
         } catch (error) {
             console.error('❌ 發送回饋失敗:', error);
-            const sendFailedMessage = window.i18nManager ? window.i18nManager.t('feedback.sendFailed') : '傳送失敗，請重試';
-            window.MCPFeedback.Utils.showMessage(sendFailedMessage, window.MCPFeedback.Utils.CONSTANTS.MESSAGE_ERROR);
-
-            // 沒送出去的內容不會有送達或撤回通知，暫存也要丟掉
-            if (this.pendingSendManager) {
-                this.pendingSendManager.discardDraft();
-            }
-
-            // 恢復到等待狀態
-            if (this.uiManager) {
-                this.uiManager.setFeedbackState(window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_WAITING);
-            }
+            this.rejectSubmission('feedback.sendFailed');
         }
     };
 
@@ -1601,6 +1586,11 @@
     /**
      * 更新摘要狀態
      */
+    FeedbackApp.prototype.renderDeliveryStatus = function() {
+        const key = this.uiManager.feedbackDelivered ? 'feedback.pickedUp' : 'feedback.awaitingPickup';
+        this.updateSummaryStatus(window.i18nManager ? window.i18nManager.t(key) : key);
+    };
+
     FeedbackApp.prototype.updateSummaryStatus = function(message) {
         const summaryElements = document.querySelectorAll('.ai-summary-content');
         summaryElements.forEach(function(element) {
@@ -1615,7 +1605,9 @@
         console.log('🔄 處理自動檢測到的會話更新:', sessionData);
 
         // 只更新當前會話 ID，不管理狀態
-        this.currentSessionId = sessionData.session_id;
+        this.selectSession(sessionData);
+        this.awaitingStatus = true;
+        this.webSocketManager.requestSessionStatus();
 
         // 局部更新頁面內容
         this.refreshPageContent();
@@ -1642,24 +1634,13 @@
             .then(function(sessionData) {
                 console.log('📥 獲取到最新會話資料:', sessionData);
 
-                // 檢查並保護已提交狀態
-                if (sessionData.session_id && self.uiManager) {
-                    const currentState = self.uiManager.getFeedbackState();
-                    if (currentState !== window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_SUBMITTED) {
-                        self.uiManager.setFeedbackState(window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_WAITING, sessionData.session_id);
-                        console.log('🔄 局部更新：重置回饋狀態為等待中');
-                    } else {
-                        console.log('🔒 局部更新：保護已提交狀態，不重置');
-                        // 只更新會話ID，保持已提交狀態
-                        self.uiManager.setFeedbackState(window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_SUBMITTED, sessionData.session_id);
-                    }
-                }
+                // 旧 HTTP 响应不能覆盖新会话的摘要，提交状态只由 WebSocket 更新。
+                if (sessionData.session_id !== self.currentSessionId) return;
 
                 // 更新 AI 摘要內容
                 if (self.uiManager) {
                     // console.log('🔧 準備更新 AI 摘要內容，summary 長度:', sessionData.summary ? sessionData.summary.length : 'undefined');
                     self.uiManager.updateAISummaryContent(sessionData.summary);
-                    self.uiManager.resetFeedbackForm(false);  // 不清空文字內容
                     self.uiManager.updateStatusIndicator();
                 }
 
@@ -1840,7 +1821,8 @@
         console.log('🔍 當前回饋狀態:', currentState, '是否等待回饋:', isWaitingForFeedback);
 
         // 如果所有條件都滿足，啟動自動提交
-        if (autoSubmitEnabled && validAutoSubmitPrompt && autoSubmitTimeout && isWaitingForFeedback) {
+        if (autoSubmitEnabled && validAutoSubmitPrompt && autoSubmitTimeout && isWaitingForFeedback &&
+            !this.awaitingStatus && !this.draftNeedsReview && !this.pendingSubmission) {
             // 同一會話重複的 waiting 狀態推送也會走到這裡：WebSocket 重連、Cursor 取消調用或軟超時後
             // 沒人接續時伺服器每個心跳的補發。倒數已在為同一會話、同一提示詞、同一時長進行就要保留——
             // 重啟會讓倒數歸零重來，狀態被反覆推送時永遠到不了 0；使用者暫停中的倒數也不該被悄悄重置
@@ -1885,7 +1867,7 @@
             const currentState = this.uiManager ? this.uiManager.getFeedbackState() : null;
             const isWaitingForFeedback = currentState === window.MCPFeedback.Utils.CONSTANTS.FEEDBACK_WAITING;
 
-            if (isWaitingForFeedback) {
+            if (isWaitingForFeedback && !this.awaitingStatus && !this.draftNeedsReview && !this.pendingSubmission) {
                 // 啟動自動提交
                 this.autoSubmitManager.start(settings.timeout, settings.promptId);
                 this.updateAutoSubmitStatus('enabled', settings.timeout);
@@ -1907,6 +1889,10 @@
      * 執行自動提交
      */
     FeedbackApp.prototype.performAutoSubmit = function() {
+        if (this.awaitingStatus || this.draftNeedsReview || this.pendingSubmission || this.inFlight) {
+            if (this.autoSubmitManager) this.autoSubmitManager.stop();
+            return;
+        }
         console.log('⏰ 執行自動提交...');
 
         if (!this.autoSubmitManager || !this.promptManager || !this.settingsManager) {
@@ -2143,6 +2129,7 @@
      * 清理資源
      */
     FeedbackApp.prototype.cleanup = function() {
+        clearTimeout(this.draftTimer);
         console.log('🧹 清理應用程式資源...');
 
         if (this.autoSubmitManager) {

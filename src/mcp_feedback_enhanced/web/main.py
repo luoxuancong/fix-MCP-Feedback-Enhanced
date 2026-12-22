@@ -31,7 +31,12 @@ from ..debug import web_debug_log as debug_log
 from ..utils.error_handler import ErrorHandler, ErrorType
 from ..utils.memory_monitor import get_memory_monitor
 from .models import CleanupReason, SessionStatus, WebFeedbackSession
-from .models.feedback_session import RESUME_OVERDUE_SECONDS, TEMP_DIR, SoftTimeoutError
+from .models.feedback_session import (
+    RESUME_OVERDUE_SECONDS,
+    TEMP_DIR,
+    FeedbackConflictError,
+    SoftTimeoutError,
+)
 from .routes import setup_routes
 from .utils import get_browser_opener, interrupt_inbox
 from .utils.compression_config import get_compression_manager
@@ -117,6 +122,7 @@ class WebUIManager:
         # 重構：使用單一活躍會話而非會話字典
         self.current_session: WebFeedbackSession | None = None
         self.sessions: dict[str, WebFeedbackSession] = {}  # 保留用於向後兼容
+        self._feedback_call_lock = threading.Lock()
 
         # 會話更新通知標記
         self._pending_session_update = False
@@ -771,6 +777,12 @@ class WebUIManager:
         message = {"type": "status_update", "status_info": session.get_status_info()}
 
         async def send(ws: WebSocket) -> None:
+            # 调度期间可能已切换会话或重连，旧快照不能让页面回退到上一轮。
+            if (
+                self.current_session is not session
+                or session.websocket is not websocket
+            ):
+                return
             try:
                 await ws.send_json(message)
             except Exception as e:
@@ -1286,7 +1298,43 @@ async def launch_web_feedback_ui(
     """
     manager = get_web_ui_manager()
 
+    # 一个实例只有一个反馈窗口。重叠调用不能替换页面，也不能排队领取下一轮的回复。
+    if not manager._feedback_call_lock.acquire(blocking=False):
+        raise FeedbackConflictError("其他调用正在等待反馈，本次调用未接管会话。")
+    try:
+        return await _run_feedback_call(
+            manager,
+            project_directory,
+            summary,
+            timeout,
+            soft_timeout=soft_timeout,
+            continue_waiting=continue_waiting,
+        )
+    finally:
+        manager._feedback_call_lock.release()
+
+
+async def _run_feedback_call(
+    manager: WebUIManager,
+    project_directory: str,
+    summary: str,
+    timeout: int,
+    *,
+    soft_timeout: int | None,
+    continue_waiting: bool,
+) -> dict:
     session = manager.get_current_session()
+    if session is not None and interrupt_inbox.normalize_project_path(
+        session.project_directory
+    ) != interrupt_inbox.normalize_project_path(project_directory):
+        # 换项目时不能领取旧回复、取消撤回计时器或覆盖仍在编辑的页面。
+        if session.is_waiting_for_feedback() or session.has_pending_feedback():
+            raise FeedbackConflictError(
+                "其他项目还有未完成的反馈，请等原会话结束后再试。"
+            )
+        # 已结束的其他项目也不能作为「继续等待」的摘要来源。
+        session = None
+
     resume = session is not None and (
         # 用户在两次调用之间已提交：先交付。新建会话会把这份回馈连同旧会话一起丢掉
         session.has_pending_feedback()
@@ -1386,6 +1434,8 @@ async def launch_web_feedback_ui(
             result = await session.wait_for_feedback(
                 min(timeout, soft_timeout), keep_alive_on_timeout=True
             )
+        # 标记领取后推送状态。提交通知与领取通知可能跨线程乱序到达。
+        manager.notify_status_threadsafe()
         debug_log("收到用戶回饋")
         result = _append_fallback_interrupts(
             manager, session, project_directory, result
